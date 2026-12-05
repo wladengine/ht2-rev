@@ -5,6 +5,7 @@
 
 #include "vecmath.h"
 #include "x87.h"
+#include "../portable/plane_hit.h"
 
 #define F(type, p, off) (*(type*)((BYTE*)(p) + (off)))
 
@@ -997,23 +998,13 @@ extern "C" float* __cdecl Vec3_RejectFrom(float* out, float* a, float* b, float*
 // [FUN_4e6490] the point c + e*t on the plane (a, normal b)
 extern "C" float* __cdecl Vec3_PlaneHit(float* out, float* a, float* b, float* c, float* e)
 {
-    float t[3], s[3];
-    double n = CallC<double>(FUN_610f00, b, (float*)Vec3_Sub((Vec3*)t, (const Vec3*)a, (const Vec3*)c));
-    double r = n / Vec3_Dot((const Vec3*)b, (const Vec3*)e);
-    Vec3_Scaled((Vec3*)s, (const Vec3*)e, (float)r);
-    Vec3_Add((Vec3*)out, (const Vec3*)c, (const Vec3*)s);
-    return out;
+    return ht2::physics::planeHit(out, a, b, c, e, nullptr);
 }
 
 // [FUN_4e6502] Vec3_PlaneHit that also stores t
 extern "C" float* __cdecl Vec3_PlaneHitT(float* out, float* a, float* b, float* c, float* e, double* tOut)
 {
-    float t[3], s[3];
-    double n = CallC<double>(FUN_610f00, b, (float*)Vec3_Sub((Vec3*)t, (const Vec3*)a, (const Vec3*)c));
-    *tOut = n / Vec3_Dot((const Vec3*)b, (const Vec3*)e);
-    Vec3_Scaled((Vec3*)s, (const Vec3*)e, (float)*tOut);
-    Vec3_Add((Vec3*)out, (const Vec3*)c, (const Vec3*)s);
-    return out;
+    return ht2::physics::planeHit(out, a, b, c, e, tOut);
 }
 
 

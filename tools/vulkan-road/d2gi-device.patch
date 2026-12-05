@@ -1,0 +1,28 @@
+--- a/D2GI/src/d2gi/d2gi.cpp
++++ b/D2GI/src/d2gi/d2gi.cpp
+@@ -28,4 +28,8 @@
+ float D2GI::m_LastBltX, D2GI::m_LastBltY;
+ 
++// Borrowed only for a synchronous call on the game's render thread.
++static void* roadDevice;
++extern "C" __declspec(dllexport) void* __cdecl RoadDevice() { return roadDevice; }
++
+ D2GI::D2GI()
+ 	: m_pD3D9(D3D9::Direct3DCreate9(D3D_SDK_VERSION)), m_Blitter(this), m_StridedRenderer(this), m_MinimapRenderer(this)
+@@ -141,4 +145,10 @@
+ VOID D2GI::ReleaseResources(bool bResettingDevice)
+ {
++    roadDevice = nullptr;
++    if (HMODULE module = GetModuleHandleW(L"ht2-road-vulkan.dll")) {
++        using Release = void (__cdecl*)();
++        if (auto release = reinterpret_cast<Release>(GetProcAddress(module, "RoadRelease")))
++            release();
++    }
+ 	m_MinimapRenderer.ReleaseResources(bResettingDevice);
+ 
+@@ -458,4 +468,5 @@
+ void D2GI::OnSceneBegin()
+ {
++    roadDevice = m_pDev;
+ 	// Some old game versions can call BeginScene/EndScene pairs with nothing between
+ 	// or just with back buffer write inside. So we should track RS_3D_RENDERING state

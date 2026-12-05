@@ -3,8 +3,13 @@
 // counters of players per place.
 
 #define _CRT_SECURE_NO_WARNINGS     // strcpy as in the game
+#include "freight_gears.h"
+#include "freight_admission.h"
 #include <string.h>
 #include "road.h"
+#include "../truck/traffic_signal.h"
+#include "../truck/traffic_motion.h"
+#include <map>
 
 static const char s_playId[] = "$Id: ai_play.cpp 2001/8/14 15:09:54";
 static const char s_playFile[] = "C:\\Nek\\Vrappl\\Gi\\Htai\\Ai_play.cpp";
@@ -1427,6 +1432,8 @@ KING_VAR(BYTE*, g_q52_68b990, 68b990)
 // back to the pool)
 extern "C" void __cdecl Players_Clear(void)
 {
+    freight_admission::Reset();
+    freight_gears::Drivers().clear();
     Players_SetCurrent(g_q52_68b990);
     for (BYTE* n = F(BYTE*, g_q52_68b990, 0); n != g_q52_68b990;) {
         BYTE* e = n;
@@ -1540,7 +1547,74 @@ static void Ps_32(BYTE* s, DWORD v) { Ps_Bytes(s, &v, 4); }
 static void Ps_64(BYTE* s, const BYTE* p) { DWORD v[2] = {F(DWORD, p, 0), F(DWORD, p, 4)}; Ps_Bytes(s, v, 8); }
 static void Ps_8(BYTE* s, BYTE v) { Ps_Bytes(s, &v, 1); }
 
+
+
+namespace traffic_motion {
+// Lifetime runs from a PLYD read to the first local wheel decision.
+// Never apply an old launch when a driver streams back much later.
+static std::map<BYTE*, Snapshot> pending;
+
+static bool Valid(const Snapshot& state)
+{
+    // BlockedLateralSlots uses nine half-lane slots. The wheel solver
+    // rejects linear components outside its 100-unit motion box.
+    if (state.model < 0 || state.halfLane < 0 || state.halfLane > 8 ||
+        state.targetLane < 0 || state.targetLane > 4 || state.targetOrdered > 1)
+        return false;
+    for (int i = 0; i < 3; ++i) {
+        if (!(state.linear[i] >= -100 && state.linear[i] <= 100 &&
+              state.angular[i] >= -100 && state.angular[i] <= 100))
+            return false;
+    }
+    return true;
+}
+
+void Forget(BYTE* player)
+{
+    if (!pending.empty())
+        pending.erase(player);
+}
+
+void DiscardUnloaded()
+{
+    if (pending.empty())
+        return;
+    for (auto it = pending.begin(); it != pending.end();) {
+        const int vehicle = F(int, it->first, 84);
+        if (vehicle < 0 || !Vehicle_Exists(vehicle))
+            it = pending.erase(it);
+        else
+            ++it;
+    }
+}
+
+bool Take(BYTE* player, int model, Snapshot& state)
+{
+    if (pending.empty())
+        return false;
+    auto it = pending.find(player);
+    if (it == pending.end())
+        return false;
+    state = it->second;
+    pending.erase(it);
+    return state.model == model;
+}
+}
 extern "C" {
+
+extern "C" bool __cdecl Ai_UsesRoadTraffic(BYTE* player);
+// Little-endian tag of the optional occupied-lane record inside PLYD.
+static constexpr DWORD kLaneChunk = 0x454e414c;
+static constexpr DWORD kWheelMotionChunk = 0x544f4d57;
+
+static bool Ps_OrdinaryWheelDriver(BYTE* self)
+{
+    const DWORD flags = F(DWORD, self, 88);
+    return F(int, self, 76) >= 0 && F(int, self, 32) >= 0 && (flags & 1) &&
+           !(flags & (4 | 0x4000 | 0x80000 | 0x8000000)) && !F(BYTE, self, 488) &&
+           Ai_UsesRoadTraffic(self - 8);
+}
+
 
 // [FUN_475b20] appends player self to the save stream s: the name, then blocks with the two records (+508,
 // +512), the 40-byte records (+64), the state, and the matrices (+888, +912)
@@ -1657,6 +1731,22 @@ void __fastcall Player_Save(BYTE* self, void*, BYTE* s)
     Ps_Bytes(s, self + 912, 24);
     Ps_32(s, F(DWORD, self, 936));
     CallC(FUN_490ce0, s, &at);
+
+    // The resource stream retains active bodies. The occupied lane also
+    // survives when an ordinary driver has no active body at save time.
+    const int lane = F(int, self, 876), vehicle = F(int, self, 76);
+    if (lane >= 0 && lane < 4096 && vehicle >= 0 && F(int, self, 32) >= 0 &&
+        !(F(DWORD, self, 88) & 1) && !F(BYTE, self, 488) && Ai_UsesRoadTraffic(self - 8)) {
+        CallC(FUN_490c90, s, &kLaneChunk, &at);
+        Ps_32(s, lane);
+        CallC(FUN_490ce0, s, &at);
+    }
+    traffic_motion::Snapshot motion;
+    if (Ps_OrdinaryWheelDriver(self) && traffic_motion::Capture(self - 8, motion) && traffic_motion::Valid(motion)) {
+        CallC(FUN_490c90, s, &kWheelMotionChunk, &at);
+        Ps_Bytes(s, &motion, sizeof(motion));
+        CallC(FUN_490ce0, s, &at);
+    }
     CallC(FUN_490ce0, s, &outer);
 }
 
@@ -1812,6 +1902,10 @@ void __fastcall Player_Load(BYTE* self, void*, BYTE** cur)
     *cur = name + strlen((char*)name) + 1;
     int id, size;
     BYTE* data;
+    DWORD savedLane = 4096;
+    traffic_motion::Snapshot motion = {};
+    bool hasMotion = false;
+    traffic_motion::Forget(self - 8);
     Save_ParseHeader((int**)cur, &id, (int**)&data, &size);
     if (id == g_pl66fa98 && data - *cur + size) {
         do {
@@ -1926,6 +2020,13 @@ void __fastcall Player_Load(BYTE* self, void*, BYTE** cur)
                 F(DWORD, self, 836) = Pl_32(cur);
                 Pl_64(cur, self + 856);
                 Player_SetPlace((Player*)self, 0, Pl_32(cur));
+            } else if ((DWORD)bid == kWheelMotionChunk && bsize == sizeof(motion)) {
+                memcpy(&motion, *cur, sizeof(motion));
+                hasMotion = traffic_motion::Valid(motion);
+            } else if ((DWORD)bid == kLaneChunk && bsize == sizeof(DWORD)) {
+                const DWORD lane = Pl_32(cur);
+                if (lane < 4096)
+                    savedLane = lane;
             } else if (bid == g_pl66fa68) {
                 for (int off = 888; off < 936; off += 8)
                     Pl_64(cur, self + off);
@@ -1949,6 +2050,11 @@ void __fastcall Player_Load(BYTE* self, void*, BYTE** cur)
         F(DWORD, self, 720) = Pl_8(cur);
         F(DWORD, self, 716) = Pl_8(cur);
     }
+    if (hasMotion && Ps_OrdinaryWheelDriver(self))
+        traffic_motion::pending[self - 8] = motion;
+    if (savedLane < 4096 && F(int, self, 76) >= 0 && F(int, self, 32) >= 0 &&
+        !(F(DWORD, self, 88) & 1) && !F(BYTE, self, 488) && Ai_UsesRoadTraffic(self - 8))
+        F(int, self, 876) = (int)savedLane;
     Save_BlockEnd(cur, data, size);
 }
 
@@ -1973,6 +2079,7 @@ extern "C" void FUN_474290(); KING_ALIAS("_FUN_474290", "@Player_SetPosition@12"
 extern "C" void __cdecl Player_EndDealOf(BYTE* p);
 extern "C" void __cdecl Player_CheckGoods(BYTE* p);
 extern "C" int __cdecl Ai_GoIdle(BYTE* p);
+extern "C" int __cdecl Ai_DispatchHire(BYTE* p);
 extern "C" void FUN_419760(); KING_ALIAS("_FUN_419760", "_Ai_GoIdle")
 extern "C" void __cdecl Player_Call471ec0(int player);
 extern "C" void FUN_472270(); KING_ALIAS("_FUN_472270", "_Player_Call471ec0")
@@ -2396,7 +2503,7 @@ int __cdecl Player_Hire(BYTE* a, BYTE* b)
     PodVec_Assign((BYTE**)(b + 180), 0, (BYTE* const*)(r2 + 1));
     Vec1_Free((BYTE**)(r2 + 1), 0);
     if (F(int, b, 100) == 257)
-        Ai_GoIdle(b);
+        Ai_DispatchHire(b);
     F(int, b, 544) = 0;
     F(int, b, 548) = 0;
     Player_UpdateFlags(a);
@@ -2429,6 +2536,8 @@ extern "C" {
 // +152 (16-byte records), +136, +64, +16 and +0
 void __fastcall Player_Destroy(BYTE* p)
 {
+    traffic_signal::Cancel(p - 8);
+    traffic_motion::Forget(p - 8);
     F(int, p, 80) = 0;
     for (int off = 508; off <= 512; off += 4)
         if (BYTE* o = F(BYTE*, p, off)) {

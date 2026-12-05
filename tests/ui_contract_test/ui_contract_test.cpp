@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <objbase.h>
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
@@ -152,9 +153,11 @@ static int RasterChecks(){
  }
  return failures;
 }
+#include "vehicle_lod_cases.h"
+#include "save_slots_cases.h"
 int main(int argc,char**argv){
  if(argc!=2||!MapOriginal(argv[1]))return 2;
- int failures=RasterChecks();
+ int failures=RasterChecks() + !vehicle_lod::Run() + !vehicle_lod::World();
  BOTH(0x5c0020,List_DrawAt,List);BOTH(0x51c870,Storage_ReadSubImage,Read);BOTH(0x518760,Storage_ReadImage,Read);
  BOTH(0x5b86c0,Bitmap_Draw,Bitmap);BOTH(0x5ea170,Text_Draw,Text);BOTH(0x5b73a0,Window_DrawLine,Line);
  // Use a real CRT formatter for both callers; original argument promotion remains unmodified.
@@ -185,5 +188,6 @@ int main(int argc,char**argv){
   bool equal=!memcmp(&want,&got,sizeof want);bool ok=reference&&equal;failures+=!ok;
   printf("hint %d reference=%d equal=%d child=%d %s\n",t,reference,equal,got.hint==(int)hintButton,ok?"PASS":"FAIL");
  }
- printf("%d/96 failures\n",failures);return failures?1:0;
+ failures += !slot_test::Run();
+ printf("%d/99 failures\n",failures);return failures?1:0;
 }

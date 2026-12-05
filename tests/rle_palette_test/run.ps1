@@ -27,7 +27,7 @@ try {
     if ($NegativeControl) {
         & $tc.Python "$PSScriptRoot\negative.py" "$repo\src\engine\renderer.cpp" "$out\old-renderer.cpp"
         if ($LASTEXITCODE) { throw 'Negative source generation failed' }
-        & "$($tc.VcDir)\bin\HostX86\x86\cl.exe" /nologo /c /O2 /GS- /Zl /GR- /EHs-c- /arch:IA32 "/I$repo\src\common" "/I$($tc.VcDir)\include" "/I$($tc.SdkRoot)\Include\$($tc.SdkVersion)\um" "/I$($tc.SdkRoot)\Include\$($tc.SdkVersion)\shared" "/I$($tc.SdkRoot)\Include\$($tc.SdkVersion)\ucrt" "/Fo$out\old-renderer.obj" "$out\old-renderer.cpp" 2>&1 | Tee-Object "$out\negative-compile.log"
+        & "$($tc.VcDir)\bin\HostX86\x86\cl.exe" /nologo /c /O2 /GS- /Zl /GR- /EHs-c- /arch:IA32 "/I$repo\src\common" "/I$repo\src\engine" "/I$($tc.VcDir)\include" "/I$($tc.SdkRoot)\Include\$($tc.SdkVersion)\um" "/I$($tc.SdkRoot)\Include\$($tc.SdkVersion)\shared" "/I$($tc.SdkRoot)\Include\$($tc.SdkVersion)\ucrt" "/Fo$out\old-renderer.obj" "$out\old-renderer.cpp" 2>&1 | Tee-Object "$out\negative-compile.log"
         if ($LASTEXITCODE) { throw 'Negative source compilation failed' }
         $link=$link.Replace(' renderer.obj ', " `"$out\old-renderer.obj`" ")
     }

@@ -21,6 +21,19 @@ static bool Check(const float planes[][4], int count) {
         const float world[] = {(float)sign,0,0,0,(float)sign,0,0,0,1,ox,oy,oz};
         const float inverse[] = {(float)sign,0,0,0,(float)sign,0,0,0,1,-sign*ox,-sign*oy,-oz};
         memcpy(body+500,world,48); memcpy(body+596,inverse,48);
+        if (count == 6 && sign == 1) {
+            // A finite but far outside original projection on the top face.
+            const float start[] = {1.5f, 0, 2.9150002f}, end[] = {0, 0, 2.915f};
+            BYTE ref[208] = {}, got[208] = {};
+            bool ok = segment(start,end,(int)body,ref,0x3c23d70a) && F(float,ref,52) > 10000 &&
+                      Body_SegmentContact(start,end,(int)body,got,0x3c23d70a) &&
+                      F(float,got,52) == 1.31f && F(float,got,56) == 0 &&
+                      F(float,got,60) >= end[2] && F(float,got,60) <= start[2] &&
+                      F(float,got,64) == 1 && F(float,got,68) == 0 && F(float,got,72) == 0;
+            printf("grazing sweep originalX=%.9g actualX=%.9g entryFace=%d\n",
+                   F(float,ref,52), F(float,got,52), ok);
+            if (!ok) ++mismatches;
+        }
         for (float x : {0.f, 1.295f, 1.305f, 2.5f})
         for (float y : {3.f, 3.46f, 3.465f, 3.49f})
         for (float z : {0.f, 2.9f, 4.f, 7.f}) {
@@ -38,7 +51,20 @@ static bool Check(const float planes[][4], int count) {
                 if (expect) ++referenceHits;
                 if (!expect && actual) ++falseHits;
                 if (expect && !actual) ++missed;
-                if (actual!=expect || (actual && memcmp(ref+52,got+52,24))) ++mismatches;
+                bool matches = actual == expect;
+                if (matches && actual) {
+                    if (sweep && !_finite(F(float,ref,56))) {
+                        // Both fixtures have a front face at local y=3.46. The
+                        // original projects along y onto a parallel side plane.
+                        const float front = oy + sign * 3.47f;
+                        matches = F(float,got,52) == end[0] && F(float,got,56) == front &&
+                                  F(float,got,60) == end[2] && F(float,got,64) == 0 &&
+                                  F(float,got,68) == sign && F(float,got,72) == 0;
+                    } else {
+                        matches = !memcmp(ref+52,got+52,24);
+                    }
+                }
+                if (!matches) ++mismatches;
                 ++cases;
             }
         }

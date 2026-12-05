@@ -5,8 +5,14 @@
 
 #define _CRT_SECURE_NO_WARNINGS
 #include <string.h>
+#include <algorithm>
+#include <vector>
+#include <string>
 #include "vecmath.h"
+#include "../engine/panel_text.h"
 #include "terrain_view.h"
+#include "panel_money.h"
+#include "../ai/kiosk_hires.h"
 
 #define F(type, p, off) (*(type*)((BYTE*)(p) + (off)))
 
@@ -892,27 +898,49 @@ KING_VAR(char, g_fmtInt66c8cc, 66c8cc)     // "%d"
 KING_VAR(AsmLabel, scoreTimeFormat, 67c3e8)
 KING_VAR(AsmLabel, scoreMoneyFormat, 677a74)
 
+// Use the native font whenever an enlarged field would crowd its neighbour.
+static void TableText(bool panel, BYTE* surface, int x, int y, int width, BYTE* font,
+                      const char* text, int color, bool boxed = false)
+{
+    if (panel && panel_text::Draw(surface, x, y, width, text, 0xffffff)) return;
+    if (boxed) Font_DrawText(surface, x, y, width, font, (const BYTE*)text, color, 0);
+    else Text_Draw((int)surface, x, y, font, text, color, 0);
+}
+
 // the table of the results: place, name and time or money
 // [FUN_574810]
-extern "C" void __cdecl Scores_Draw(BYTE* surface, int x, int y)
+template<class DrawField>
+static void DrawScoreFields(int x, int y, const DrawField& field)
 {
     char buf[64];
     int xx = x + 38;
     for (int i = 0; i < g_scoreCount; i++) {
         sprintf(buf, &g_fmtInt66c8cc, i + 1);
         int yy = y + 15 + (i % 4) * 20;
-        Text_Draw((int)surface, xx - 33, yy, (BYTE*)g_fontMenu, buf, 6, 0);
-        Font_DrawText(surface, xx, yy, 70, (BYTE*)g_fontMenu, (const BYTE*)g_scoreNames[i], 6, 0);
+        field(xx - 33, yy, 30, buf, false);
+        field(xx, yy, 70, (const char*)g_scoreNames[i], true);
         double v = g_scoreValues[i];
         if (F(int, g_6cec98, 384) < 2) {
             int t = static_cast<int>(static_cast<__int64>(v));
             sprintf(buf, scoreTimeFormat, t / 60, t % 60);
         } else
             sprintf(buf, scoreMoneyFormat, static_cast<int>(static_cast<__int64>(v)));
-        Text_Draw((int)surface, xx + 74, yy, (BYTE*)g_fontMenu, buf, 6, 0);
+        field(xx + 74, yy, 69, buf, false);
         if (i == 3)
             xx += 181;
     }
+}
+
+static void DrawScores(BYTE* surface,int x,int y,bool panel)
+{
+    DrawScoreFields(x,y,[&](int left,int baseline,int width,const char* text,bool boxed) {
+        TableText(panel,surface,left,baseline,width,(BYTE*)g_fontMenu,text,6,boxed);
+    });
+}
+
+extern "C" void __cdecl Scores_Draw(BYTE* surface, int x, int y)
+{
+    DrawScores(surface, x, y, false);
 }
 
 // --- network messages of the copter and the report records of the
@@ -1380,25 +1408,32 @@ KING_VAR(char, g_strZero, 67c178)      // "zero"
 KING_VAR(char, g_vtbl64feec, 64feec)
 KING_VAR(char, g_vtbl64fea0, 64fea0)
 
-// [FUN_56efc0] a new 160-byte gauge object with its needle (range d / 7; colours by the flag), shown at once
+extern "C" bool __cdecl EventPool_AllowsWheelFountain();
+extern "C" void __cdecl Particles_SkipWheelFountain(int streams);
+
+// [FUN_56efc0] Create the ten-stream fountain emitted by a wheel on ice or sand.
 extern "C" void __cdecl Gauge_Create(DWORD x0, DWORD y0, DWORD z0, DWORD x1, DWORD y1, DWORD z1, double range, int alt)
 {
-    BYTE* o = (BYTE*)operator new(160);
-    if (o) {
-        MediaObj_Construct(o, 0, (BYTE*)(F(int, g_6cec6c, 1356)), &g_strZero, 0);
-        DWORD colors[4] = { 0xFF1E1E1E, 0xFF646464, 0xFF1E1E1E, 0xFF323C1E };
-        F(void*, o, 0) = &g_vtbl64feec;
-        F(void*, o, 32) = &g_vtbl64fea0;
-        BYTE* p = (BYTE*)operator new(32);
-        if (p) {
-            struct V3 { DWORD x, y, z; } a = { x0, y0, z0 }, b = { x1, y1, z1 };
-            F(BYTE*, o, 96) = CallThis<BYTE*>(FUN_5cec90, p, 10, a, b, range * 0.14285714285714285, alt ? colors + 2 : colors, 2, 0);
-        } else
-            F(BYTE*, o, 96) = 0;
+    constexpr int streams = 10;
+    if (!EventPool_AllowsWheelFountain()) {
+        Particles_SkipWheelFountain(streams);
+        return;
     }
+    BYTE* o = (BYTE*)operator new(160);
+    if (!o) return;
+    MediaObj_Construct(o, 0, (BYTE*)(F(int, g_6cec6c, 1356)), &g_strZero, 0);
+    F(void*, o, 0) = &g_vtbl64feec;
+    F(void*, o, 32) = &g_vtbl64fea0;
+    DWORD colors[4] = { 0xFF1E1E1E, 0xFF646464, 0xFF1E1E1E, 0xFF323C1E };
+    struct V3 { DWORD x, y, z; } a = { x0, y0, z0 }, b = { x1, y1, z1 };
+    BYTE* fountain = (BYTE*)operator new(32);
+    if (fountain)
+        fountain = CallThis<BYTE*>(FUN_5cec90, fountain, streams, a, b, range * 0.14285714285714285, alt ? colors + 2 : colors, 2, 0);
+    F(BYTE*, o, 96) = fountain;
     CallVirt(o, 24, 1);
 }
 
+extern "C" int __cdecl Ai_LicenceCount(BYTE* player);
 extern "C" void __cdecl Ai_GetPlayerData(BYTE* p, BYTE* o);
 extern "C" void FUN_43fc40(); KING_ALIAS("_FUN_43fc40", "_Ai_GetPlayerData")    // a vehicle's info by id (id, out)
 extern "C" void FUN_5ea1b0(); KING_ALIAS("_FUN_5ea1b0", "_Font_DrawText")    // text in a box
@@ -1410,22 +1445,70 @@ KING_VAR(char, g_fmtTenths, 67c3d8)        // "%4.1f"
 typedef void* ImageTable[1];
 KING_VAR(ImageTable, g_images6f2e38, 6f2e38)
 
+extern "C" int __fastcall Font_TextWidth(BYTE*, void*, const char*);
+
+extern "C" DWORD* __fastcall Window_GetRect(BYTE*, void*, DWORD*);
+// F2 uses native artwork coordinates in both layouts.
+static int rankingPercent=100;
+static int RankingPixels(int value) { return MulDiv(value,rankingPercent,100); }
+extern "C" void __cdecl Pager_DrawScaledImage(BYTE*,int,int,BYTE*,float);
+extern "C" void __cdecl Font_DrawMessageAtScale(BYTE*,int,int,int,BYTE*,const BYTE*,DWORD,int,float);
+
+static void RankingCell(BYTE* surface,int x,int top,int width,int height,const char* text,DWORD ink)
+{
+    if (panel_text::DrawCell(surface,x,top,width,height,text,ink,RankingPixels(16))) return;
+    BYTE* font=(BYTE*)g_font6ced24;
+    int margin=(std::max)(0,(width-RankingPixels(Font_TextWidth(font,0,text)))/2);
+    Font_DrawMessageAtScale(surface,x+margin,top+(height+RankingPixels(F(int,font,20)))/2-1,
+                  width-margin,font,(const BYTE*)text,6,0,rankingPercent/100.f);
+}
+
 // [FUN_574190] one line of the vehicle list: name, damage %, count, distance and the type icon; whether it is the player's
-extern "C" int __cdecl CarList_DrawLine(void* surface, int x, int y, int id)
+static int DrawCarRow(BYTE* surface, int x, int y, int id, bool panel, int rank = 0, bool separatePlace = false)
 {
     DWORD flags = (DWORD)Player_Flags((BYTE*)id);
     BYTE info[256];
     Ai_GetPlayerData((BYTE*)id, info);
     char text[100];
-    Font_DrawText((BYTE*)surface, x + 45, y + 23, 70, (BYTE*)g_font6ced24, (const BYTE*)(F(DWORD, info, 48)), 6, 0);
-    sprintf(text, &g_fmtPercent, (int)(F(double, info, 104) * 100.0), 37);
-    Text_Draw((int)surface, x + 135, y + 23, (BYTE*)g_font6ced24, text, 6, 0);
-    sprintf(text, &g_fmtInt66c8cc, F(int, info, 80));
-    Text_Draw((int)surface, x + 220, y + 23, (BYTE*)g_font6ced24, text, 6, 0);
-    sprintf(text, &g_fmtTenths, F(double, info, 112));
-    Text_Draw((int)surface, x + 270, y + 23, (BYTE*)g_font6ced24, text, 6, 0);
-    if (flags & 0x1000)
-        CallC(FUN_5b8980, surface, x, y, g_images6f2e38[F(int, info, 56)], 0);
+    if (separatePlace) {
+        // The dark inset starts six pixels below the icon and is 19 pixels high.
+        int top=y+RankingPixels(6);
+        DWORD ink=F(int,info,8)==1 ? 0xffdf77 : 0xffffff;
+        sprintf(text,"%d",rank);
+        RankingCell(surface,x+RankingPixels(33),top,RankingPixels(26),RankingPixels(19),text,ink);
+        RankingCell(surface,x+RankingPixels(62),top,RankingPixels(70),RankingPixels(19),F(const char*,info,48),ink);
+        sprintf(text,&g_fmtPercent,(int)(F(double,info,104)*100.0),37);
+        RankingCell(surface,x+RankingPixels(136),top,RankingPixels(80),RankingPixels(19),text,0xffffff);
+        sprintf(text,&g_fmtInt66c8cc,F(int,info,80));
+        RankingCell(surface,x+RankingPixels(220),top,RankingPixels(45),RankingPixels(19),text,0xffffff);
+        sprintf(text,&g_fmtTenths,F(double,info,112));
+        RankingCell(surface,x+RankingPixels(269),top,RankingPixels(80),RankingPixels(19),text,0xffffff);
+    } else {
+        if (rank) {
+            sprintf(text,"%d",rank);
+            DWORD ink = F(int,info,8)==1 ? 0xffdf77 : 0xffffff;
+            if (!panel_text::DrawCell(surface,x+33,y+3,22,20,text,ink))
+                Font_DrawText(surface,x+33,y+22,22,(BYTE*)g_font6ced24,(BYTE*)text,6,0);
+            const char* name = F(const char*,info,48);
+            if (!panel_text::DrawCell(surface,x+56,y+3,49,20,name,ink))
+                Font_DrawText(surface,x+56,y+22,49,(BYTE*)g_font6ced24,(const BYTE*)name,6,0);
+        } else if (!panel || !panel_text::Draw(surface, x+45, y+23, 59, F(const char*, info, 48), 0xffffff))
+            Font_DrawText(surface, x+45, y+23, 70, (BYTE*)g_font6ced24, F(const BYTE*, info, 48), 6, 0);
+        sprintf(text, &g_fmtPercent, (int)(F(double, info, 104) * 100.0), 37);
+        TableText(panel, surface, x + 135, y + 23, 46, (BYTE*)g_font6ced24, text, 6);
+        sprintf(text, &g_fmtInt66c8cc, F(int, info, 80));
+        TableText(panel, surface, x + 220, y + 23, 30, (BYTE*)g_font6ced24, text, 6);
+        sprintf(text, &g_fmtTenths, F(double, info, 112));
+        TableText(panel, surface, x + 270, y + 23, 58, (BYTE*)g_font6ced24, text, 6);
+    }
+    if (flags & 0x1000) {
+        BYTE* image=(BYTE*)g_images6f2e38[F(int,info,56)];
+        if (separatePlace && rankingPercent!=100 && image && F(BYTE*,image,36)) {
+            DWORD r[4];
+            Window_GetRect(surface,0,r);
+            Pager_DrawScaledImage(surface,x+r[0],y+r[1],image,rankingPercent/100.f);
+        } else CallC(FUN_5b8980,surface,x,y,image,0);
+    }
     return F(int, info, 8) == 1;
 }
 
@@ -1433,8 +1516,152 @@ extern "C" int* __cdecl Players_First(int* out);
 extern "C" int* __cdecl Players_Next(int* out, int id);
 KING_VAR(int, g_noVehicle68b990h, 68b990)
 
+extern "C" int __cdecl CarList_DrawLine(void* s, int x, int y, int id)
+{
+    return DrawCarRow((BYTE*)s, x, y, id, false);
+}
+
+// The campaign ranking is painted directly on BackF2, without a list control.
+extern "C" void __cdecl Surface_FillRect(BYTE*, const int*, DWORD, int);
+extern "C" DWORD* __fastcall Window_GetRect(BYTE*, void*, DWORD*);
+static const int rankingRows=10, barWidth=20, barHeight=330, trackHeight=barHeight-2*barWidth;
+static int rankingOffset, rankingLimit, rankingWheel;
+static int barX, barY, frameWidth, frameHeight;
+static HWND rankingCapture;
+static int thumbGrab;
+static bool acquiredCapture;
+static int ThumbHeight() { return (std::max)(barWidth,trackHeight*rankingRows/(rankingRows+rankingLimit)); }
+static int ThumbTop() { return barWidth+MulDiv(rankingOffset,trackHeight-ThumbHeight(),rankingLimit); }
+
+static void ReleaseRankingMouse()
+{
+    HWND captured=rankingCapture;
+    rankingCapture=nullptr;
+    if (captured && acquiredCapture && GetCapture()==captured) ReleaseCapture();
+    acquiredCapture=false;
+}
+
+extern "C" bool CampaignRankingScroll(HWND hwnd, UINT msg, WPARAM key, LPARAM coords)
+{
+    if ((msg==WM_CAPTURECHANGED && (HWND)coords!=hwnd) || msg==WM_CANCELMODE || msg==WM_KILLFOCUS) {
+        ReleaseRankingMouse();
+        return false;
+    }
+    if (!g_6cec6c || !F(int,g_6cec6c,1284) || F(int,g_6cec6c,1316) || !rankingLimit) return false;
+    int offset=rankingOffset;
+    if (msg==WM_MOUSEWHEEL) {
+        rankingWheel+=GET_WHEEL_DELTA_WPARAM(key);
+        offset-=rankingWheel/WHEEL_DELTA;
+        rankingWheel%=WHEEL_DELTA;
+    } else if (msg==WM_KEYDOWN) {
+        switch (key) {
+        case VK_PRIOR: offset-=rankingRows-1; break;
+        case VK_NEXT: offset+=rankingRows-1; break;
+        case VK_HOME: offset=0; break;
+        case VK_END: offset=rankingLimit; break;
+        default: return false;
+        }
+    } else if (msg==WM_LBUTTONUP && rankingCapture) {
+        ReleaseRankingMouse();
+    } else if (msg==WM_LBUTTONDOWN || msg==WM_LBUTTONDBLCLK || (msg==WM_MOUSEMOVE && rankingCapture)) {
+        RECT client;
+        if (!GetClientRect(hwnd,&client) || !client.right || !client.bottom) return false;
+        bool contentCoords=GetPropA(hwnd,"HT2.NativeContentCoords")!=nullptr;
+        int x=MulDiv((short)LOWORD(coords),frameWidth,contentCoords ? frameWidth : client.right)-barX;
+        int y=MulDiv((short)HIWORD(coords),frameHeight,contentCoords ? frameHeight : client.bottom)-barY;
+        x=(int)floor(x*100.0/rankingPercent);
+        y=(int)floor(y*100.0/rankingPercent);
+        if (msg==WM_MOUSEMOVE) {
+            offset=MulDiv(y-thumbGrab-barWidth,rankingLimit,trackHeight-ThumbHeight());
+        } else {
+            if (x<0 || x>=barWidth || y<0 || y>=barHeight) return false;
+            if (y<barWidth) --offset;
+            else if (y>=barHeight-barWidth) ++offset;
+            else if (y<ThumbTop()) offset-=rankingRows-1;
+            else if (y>=ThumbTop()+ThumbHeight()) offset+=rankingRows-1;
+            else {
+                thumbGrab=y-ThumbTop();
+                bool alreadyCaptured=GetCapture()==hwnd;
+                if (!alreadyCaptured) SetCapture(hwnd);
+                rankingCapture=hwnd;
+                acquiredCapture=!alreadyCaptured;
+            }
+        }
+    } else return false;
+    rankingOffset=(std::max)(0,(std::min)(rankingLimit,offset));
+    return true;
+}
+
+static void DrawRankingBar(BYTE* surface,int x,int y)
+{
+    DWORD rect[4];
+    Window_GetRect(surface,0,rect);
+    barX=x+rect[0]; barY=y+rect[1];
+    BYTE* root=surface;
+    while (F(BYTE*,root,96)) root=F(BYTE*,root,96);
+    frameWidth=F(WORD,root,0); frameHeight=F(WORD,root,2);
+    auto fill=[&](int left,int top,int width,int height,DWORD rgb) {
+        int box[]={x+RankingPixels(left),y+RankingPixels(top),x+RankingPixels(left+width)-1,y+RankingPixels(top+height)-1};
+        Surface_FillRect(surface,box,0xff000000|rgb,1);
+    };
+    fill(0,0,barWidth,barHeight,0x768375);
+    fill(2,2,barWidth-4,barHeight-4,0x15231a);
+    for (int i=0;i<5;++i) {
+        fill(9-i,6+i,2*i+2,2,0xcad5bb);
+        fill(9-i,barHeight-8-i,2*i+2,2,0xcad5bb);
+    }
+    int top=ThumbTop(), height=ThumbHeight();
+    fill(2,top,barWidth-4,height,0x829581);
+    fill(4,top+2,barWidth-8,height-4,0x465e4c);
+    for (int i=-3;i<=3;i+=3) fill(6,top+height/2+i,barWidth-12,1,0xcad5bb);
+}
+
+static void DrawCampaignRanking(BYTE* surface,int x,int y,bool separatePlace)
+{
+    struct Standing { int id; double share; int sequence; };
+    static std::vector<Standing> standings;
+    standings.clear();
+    int me, id;
+    Player_CarId(&me);
+    BYTE info[256];
+    for (Players_First(&id); id!=g_noVehicle68b990h; Players_Next(&id,id)) {
+        Ai_GetPlayerData((BYTE*)id,info);
+        int type=F(int,info,8);
+        if ((type==1 || type==2) && !(Player_Flags((BYTE*)id)&0x800)) {
+            double share=F(double,info,104);
+            standings.push_back({id,share==share ? share : -1.0,int(standings.size())});
+        }
+    }
+    std::sort(standings.begin(),standings.end(),[me](const Standing& a,const Standing& b){
+        if (a.share!=b.share) return a.share>b.share;
+        if ((a.id==me)!=(b.id==me)) return a.id==me;
+        return a.sequence<b.sequence;
+    });
+    int count=int(standings.size()), playerIndex=-1;
+    for (int i=0;i<count;++i)
+        if (standings[i].id==me) playerIndex=i;
+    rankingLimit=(std::max)(0,count-rankingRows);
+    rankingOffset=(std::min)(rankingOffset,rankingLimit);
+    int end=(std::min)(count,rankingOffset+rankingRows);
+    for (int i=rankingOffset;i<end;++i) {
+        int shown=i;
+        if (playerIndex>=0 && playerIndex<rankingOffset && i==rankingOffset) shown=playerIndex;
+        if (playerIndex>=end && i==end-1) shown=playerIndex;
+        DrawCarRow(surface,x,y+RankingPixels(33*(i-rankingOffset)),standings[shown].id,true,shown+1,separatePlace);
+    }
+    if (rankingLimit) DrawRankingBar(surface,x+RankingPixels(355),y);
+    else ReleaseRankingMouse();
+    char footer[96];
+    const char* label="\xc2\xe0\xf8\xe5\x20\xec\xe5\xf1\xf2\xee";
+    if (playerIndex>=0) sprintf(footer,"%s %d/%d",label,playerIndex+1,count);
+    else sprintf(footer,"%s --",label);
+    if (panel_text::DrawRowLabel(surface,x+RankingPixels(5),y+RankingPixels(335),
+            RankingPixels(335),RankingPixels(19),footer,0xffffff,RankingPixels(16))) return;
+    TableText(true,surface,x+RankingPixels(5),y+RankingPixels(350),RankingPixels(335),(BYTE*)g_font6ced24,footer,6,true);
+}
+
 // [FUN_574310] the vehicle list: up to 60 moving vehicles sorted by damage, then the player's own line
-extern "C" void __cdecl CarList_Draw(void* surface, int x, int y, int lines)
+static void DrawCarList(BYTE* surface, int x, int y, int lines, bool panel)
 {
     int ids[60];
     double vals[60];
@@ -1476,7 +1703,7 @@ extern "C" void __cdecl CarList_Draw(void* surface, int x, int y, int lines)
     for (; i < n; i++, line += 33) {
         if (i >= lines)
             break;
-        acc |= CarList_DrawLine(surface, x, line, ids[i]);
+        acc |= DrawCarRow(surface, x, line, ids[i], panel);
         if (i == lines - 2 && !acc) {
             i++;
             acc = 0;
@@ -1487,7 +1714,12 @@ extern "C" void __cdecl CarList_Draw(void* surface, int x, int y, int lines)
         return;
     int me;
     Player_CarId(&me);
-    CarList_DrawLine(surface, x, y + i * 33, me);
+    DrawCarRow(surface, x, y + i * 33, me, panel);
+}
+
+extern "C" void __cdecl CarList_Draw(void* surface, int x, int y, int lines)
+{
+    DrawCarList((BYTE*)surface, x, y, lines, false);
 }
 
 extern "C" BYTE* __fastcall Copter_565fe0(BYTE* self, void*);
@@ -2554,7 +2786,6 @@ KING_VAR(AsmLabel, s_hd_67c430, 67c430)
 KING_VAR(BYTE*, g_hd_6cecd8, 6cecd8)
 KING_VAR(double, g_hd_one, 64b670)
 KING_VAR(double, g_hd_barScale, 650320)
-KING_VAR(AsmLabel, s_hd_intFmt, 677a74)
 KING_VAR(double, g_hd_orderScale, 650318)
 KING_VAR(double, g_hd_loadScale, 64f340)
 KING_VAR(BYTE*, g_hd_messages, 6f3438)
@@ -2564,13 +2795,89 @@ KING_VAR(float, g_hd_64c250, 64c250)
 KING_VAR(BYTE*, g_hd_6f3434, 6f3434)
 KING_VAR(AsmLabel, g_hd_6f68b0, 6f68b0)
 
-static void Hud_Image(BYTE* surface, int x, int y, int image)
+extern "C" void __cdecl DrawPanelArt(int,int,int,int,int,int,BYTE*,int,int,int);
+extern "C" void __cdecl Dd_CopySizedSprite(int,int,int,int,int,int,BYTE*,int,int);
+extern "C" void __cdecl Image_DrawPart(BYTE*,BYTE*,int*,int,int);
+
+// The world surface may still begin at the legacy 50-pixel inset while the
+// frozen frame already contains the taller dashboard. Clip in its coordinates.
+static int HudPanelClipTop(BYTE* surface)
 {
+    BYTE* root = F(BYTE*,surface,96);
+    int inset = root ? F(int,surface,104) : 0;
+    if (!root) root = surface;
+    int dashboard = F(int,root,116)==1 ? panel_text::DashboardHeight(F(WORD,root,2)) : 50;
+    return (std::max)(0,dashboard-inset);
+}
+
+static void DrawHudPanelBitmap(BYTE* surface,int x,int y,BYTE* image,int clipTop)
+{
+    if (!image) return;
+    int first = (std::max)(0,clipTop-y);
+    int rows = F(WORD,image,22);
+    if (first>=rows) return;
+    int source[]={0,first,F(WORD,image,20),rows};
+    Image_DrawPart(surface,image,source,x,y+first);
+}
+
+// The side panel artwork is 1200 pixels high. Frame its middle 768 rows as at
+// the reference resolution and apply the same transform to every live field.
+struct HudPanelLayout {
+    int height, viewportTop, offsetX;
+    int size(int value) const { return MulDiv(value,height,768); }
+    int x(int value) const { return offsetX + size(value-g_hd_x); }
+    int y(int value) const { return size(value-g_hd_y-216)-viewportTop; }
+
+    void bitmap(BYTE* surface,int left,int top,BYTE* image,int clipTop=0) const {
+        if (!image || !F(BYTE*,image,72)) return;
+        int width=F(WORD,image,20), rows=F(WORD,image,22);
+        int first=(std::max)(0,g_hd_y+216-top+((viewportTop+clipTop)*768+height-1)/height);
+        int end=(std::min)(rows,g_hd_y+984-top);
+        if (end<=first) return;
+        DWORD rect[4];
+        Window_GetRect(surface,0,rect);
+        int dy=clipTop && y(top)<clipTop ? clipTop : y(top+first);
+        DrawPanelArt(0,first,x(left)+rect[0],dy+rect[1],width,end-first,
+                           image,size(width),y(top+end)-dy,height);
+    }
+
+    void label(BYTE* surface,int left,int baseline,int width,BYTE* font,const char* text,
+               DWORD ink,int heightPx,bool right=false) const {
+        if (!text) return;
+        bool ordinary=font!=g_hd_font2;
+        for (const unsigned char* c=(const unsigned char*)text; ordinary && *c; ++c) ordinary=*c>=32;
+        if (ordinary && panel_text::DrawField(surface,x(left),y(baseline),
+                size(width),text,ink,size(heightPx),right)) return;
+        if (!font) return;
+        int natural=Font_TextWidth(font,0,text);
+        if (natural<=0) return;
+        float scale=(std::min)(float(size(heightPx))/F(int,font,20),float(size(width))/natural);
+        Font_DrawMessageAtScale(surface,x(left)-(right ? int(natural*scale) : 0),y(baseline),
+                                natural+1,font,(const BYTE*)text,5,0,scale);
+    }
+};
+
+static int orderPanelWidth, keyPanelWidth, noticeRightInset;
+
+static void Hud_Image(BYTE* surface, int x, int y, int image,const HudPanelLayout* layout=nullptr)
+{
+    if (layout) {
+        DWORD rect[4];
+        Window_GetRect(surface,0,rect);
+        Pager_DrawScaledImage(surface,layout->x(x)+rect[0],layout->y(y)+rect[1],
+                              F(BYTE*,g_hd_images,image),layout->height/768.f);
+        return;
+    }
     CallC(FUN_5b8980, surface, x, y, F(BYTE*, g_hd_images, image), 0);
 }
 
-static void Hud_Fill(BYTE* surface, int* r, int color)
+static void Hud_Fill(BYTE* surface, int* r, int color,const HudPanelLayout* layout=nullptr)
 {
+    if (layout) {
+        int scaled[]={layout->x(r[0]),layout->y(r[1]),layout->x(r[2]),layout->y(r[3])};
+        Surface_FillRect(surface,scaled,color,0);
+        return;
+    }
     Surface_FillRect(surface, r, color, 0);
 }
 
@@ -2593,7 +2900,9 @@ extern "C" {
 
 // [FUN_574950] the dashboard and its warning lights at (x, y) for the player's vehicle; alt picks the other
 // dashboard picture. Vehicle types of class 1 have their own layout.
-void __cdecl Hud_DrawLights(BYTE* surface, int x, int y, int alt)
+void __cdecl Service_ReadSelection(BYTE* panel, BYTE* state);
+
+static void DrawEquipmentDiagram(BYTE* surface, int x, int y, int alt, BYTE* panel,const HudPanelLayout* layout=nullptr)
 {
     BYTE st[19 * 16];
     Hud_InitLights(st);
@@ -2602,184 +2911,377 @@ void __cdecl Hud_DrawLights(BYTE* surface, int x, int y, int alt)
     Player_GetState((BYTE*)id, st);
     BYTE* veh = Hud_Vehicle();
 #define ON(k) F(int, st, (k) * 16)
-#define RAMP(off) Ramp_Position(veh + (off), 0)
+    int installedLamp = ON(4), installedFront = ON(0), installedWheels = ON(9);
+    if (panel)
+        Service_ReadSelection(panel, st);
+    // A pending switch has no live animation. Show its settled position
+    // until the selection returns to the installed configuration.
+    float lamp = installedLamp == ON(4) ? Ramp_Position(veh + 16216, 0) : 1.0f;
+    float front = installedFront == ON(0) ? Ramp_Position(veh + 16060, 0) : 1.0f;
+    float wheels = installedWheels == ON(9) ? Ramp_Position(veh + 16164, 0) : 1.0f;
     int type = F(int, veh, 2252);
     if (type >= g_hd_class0 && type < g_hd_class1) {
-        Bitmap_Draw(surface, x + 17, y + 722, F(BYTE*, g_hd_images, alt ? 1028 : 1020));
+        if (layout) layout->bitmap(surface, x + 17, y + 722, F(BYTE*, g_hd_images, alt ? 1028 : 1020));
+        else Bitmap_Draw(surface, x + 17, y + 722, F(BYTE*, g_hd_images, alt ? 1028 : 1020));
         for (int i = 0; i < 20; i++) {
             switch (i) {
-            case 0: if (ON(3)) Hud_Image(surface, x + 117, y + 809, 852); break;
-            case 1: if (RAMP(16216) >= g_hd_rampOn && ON(4)) Hud_Image(surface, x + 40, y + 788, 860); break;
-            case 2: if (ON(5)) Hud_Image(surface, x + 43, y + 790, 868); break;
-            case 3: if (ON(6)) Hud_Image(surface, x + 23, y + 755, 876); break;
-            case 4: if (ON(7)) Hud_Image(surface, x + 60, y + 757, 884); break;
-            case 5: if (ON(17)) Hud_Image(surface, x + 25, y + 776, 892); break;
-            case 6: if (RAMP(16060) >= g_hd_rampOn && ON(0)) Hud_Image(surface, x + 33, y + 809, 900); break;
-            case 7: if (ON(1)) Hud_Image(surface, x + 61, y + 809, 908); break;
-            case 8: if (ON(18)) Hud_Image(surface, x + 50, y + 756, 916); break;
+            case 0: if (ON(3)) Hud_Image(surface, x + 117, y + 809, 852,layout); break;
+            case 1: if (lamp >= g_hd_rampOn && ON(4)) Hud_Image(surface, x + 40, y + 788, 860,layout); break;
+            case 2: if (ON(5)) Hud_Image(surface, x + 43, y + 790, 868,layout); break;
+            case 3: if (ON(6)) Hud_Image(surface, x + 23, y + 755, 876,layout); break;
+            case 4: if (ON(7)) Hud_Image(surface, x + 60, y + 757, 884,layout); break;
+            case 5: if (ON(17)) Hud_Image(surface, x + 25, y + 776, 892,layout); break;
+            case 6: if (front >= g_hd_rampOn && ON(0)) Hud_Image(surface, x + 33, y + 809, 900,layout); break;
+            case 7: if (ON(1)) Hud_Image(surface, x + 61, y + 809, 908,layout); break;
+            case 8: if (ON(18)) Hud_Image(surface, x + 50, y + 756, 916,layout); break;
             case 9:
-                if (RAMP(16164) >= g_hd_rampOn && ON(9) == 1) {
-                    Hud_Image(surface, x + 36, y + 783, 924);
-                    Hud_Image(surface, x + 114, y + 783, 924);
+                if (wheels >= g_hd_rampOn && ON(9) == 1) {
+                    Hud_Image(surface, x + 36, y + 783, 924,layout);
+                    Hud_Image(surface, x + 114, y + 783, 924,layout);
                 }
                 break;
             case 10:
-                if (RAMP(16164) >= g_hd_rampOn && ON(9) == 2) {
-                    Hud_Image(surface, x + 36, y + 783, 932);
-                    Hud_Image(surface, x + 114, y + 783, 932);
+                if (wheels >= g_hd_rampOn && ON(9) == 2) {
+                    Hud_Image(surface, x + 36, y + 783, 932,layout);
+                    Hud_Image(surface, x + 114, y + 783, 932,layout);
                 }
                 break;
-            case 11: if (ON(13)) Hud_Image(surface, x + 123, y + 770, 940); break;
-            case 12: if (ON(2)) Hud_Image(surface, x + 117, y + 726, 948); break;
-            case 13: if (ON(15)) Hud_Image(surface, x + 63, y + 754, 956); break;
-            case 14: if (ON(16)) Hud_Image(surface, x + 61, y + 726, 964); break;
-            case 15: if (ON(10)) Hud_Image(surface, x + 33, y + 726, 972); break;
-            case 16: if (ON(12)) Hud_Image(surface, x + 89, y + 809, 980); break;
-            case 17: if (ON(8)) Hud_Image(surface, x + 89, y + 726, 988); break;
-            case 18: if (ON(11)) Hud_Image(surface, x + 33, y + 766, 996); break;
+            case 11: if (ON(13)) Hud_Image(surface, x + 123, y + 770, 940,layout); break;
+            case 12: if (ON(2)) Hud_Image(surface, x + 117, y + 726, 948,layout); break;
+            case 13: if (ON(15)) Hud_Image(surface, x + 63, y + 754, 956,layout); break;
+            case 14: if (ON(16)) Hud_Image(surface, x + 61, y + 726, 964,layout); break;
+            case 15: if (ON(10)) Hud_Image(surface, x + 33, y + 726, 972,layout); break;
+            case 16: if (ON(12)) Hud_Image(surface, x + 89, y + 809, 980,layout); break;
+            case 17: if (ON(8)) Hud_Image(surface, x + 89, y + 726, 988,layout); break;
+            case 18: if (ON(11)) Hud_Image(surface, x + 33, y + 766, 996,layout); break;
             }
         }
-        if (!(RAMP(16060) >= g_hd_rampLow))
-            Hud_Image(surface, x + 33, y + 809, 896);
-        if (!(RAMP(16216) >= g_hd_rampOn))
-            Hud_Image(surface, x + 40, y + 788, 856);
+        if (!(front >= g_hd_rampLow))
+            Hud_Image(surface, x + 33, y + 809, 896,layout);
+        if (!(lamp >= g_hd_rampOn))
+            Hud_Image(surface, x + 40, y + 788, 856,layout);
         if (F(BYTE, veh, 15508) & 3)
-            Hud_Image(surface, x + 36, y + 783, 920);
+            Hud_Image(surface, x + 36, y + 783, 920,layout);
         if (F(BYTE, veh, 15508) & 12)
-            Hud_Image(surface, x + 114, y + 783, 920);
+            Hud_Image(surface, x + 114, y + 783, 920,layout);
         if (F(int, veh, 15504) > 0)
-            Hud_Image(surface, x + 68, y + 776, 1000);
+            Hud_Image(surface, x + 68, y + 776, 1000,layout);
         if (F(int, veh, 15512) > 0)
-            Hud_Image(surface, x + 51, y + 767, 1008);
+            Hud_Image(surface, x + 51, y + 767, 1008,layout);
         if (CallVirt<int>(F(BYTE*, g_hd_game, 616), 64) > 3)
-            Hud_Image(surface, x + 23, y + 755, 872);
+            Hud_Image(surface, x + 23, y + 755, 872,layout);
         if (CallVirt<int>(F(BYTE*, g_hd_game, 616), 68) > 0)
-            Hud_Image(surface, x + 25, y + 776, 888);
+            Hud_Image(surface, x + 25, y + 776, 888,layout);
         return;
     }
-    Bitmap_Draw(surface, x + 17, y + 722, F(BYTE*, g_hd_images, alt ? 1024 : 1016));
+    if (layout) layout->bitmap(surface, x + 17, y + 722, F(BYTE*, g_hd_images, alt ? 1024 : 1016));
+        else Bitmap_Draw(surface, x + 17, y + 722, F(BYTE*, g_hd_images, alt ? 1024 : 1016));
     for (int i = 0; i < 20; i++) {
         switch (i) {
-        case 0: if (ON(3)) Hud_Image(surface, x + 117, y + 809, 684); break;
-        case 1: if (RAMP(16216) >= g_hd_rampOn && ON(4)) Hud_Image(surface, x + 44, y + 791, 692); break;
-        case 2: if (ON(5)) Hud_Image(surface, x + 47, y + 792, 700); break;
-        case 3: if (ON(6)) Hud_Image(surface, x + 27, y + 742, 708); break;
-        case 4: if (ON(7)) Hud_Image(surface, x + 28, y + 755, 716); break;
-        case 5: if (ON(17)) Hud_Image(surface, x + 24, y + 786, 724); break;
-        case 6: if (RAMP(16060) >= g_hd_rampOn && ON(0)) Hud_Image(surface, x + 33, y + 809, 732); break;
-        case 7: if (ON(1)) Hud_Image(surface, x + 61, y + 809, 740); break;
-        case 8: if (ON(18)) Hud_Image(surface, x + 61, y + 734, 748); break;
+        case 0: if (ON(3)) Hud_Image(surface, x + 117, y + 809, 684,layout); break;
+        case 1: if (lamp >= g_hd_rampOn && ON(4)) Hud_Image(surface, x + 44, y + 791, 692,layout); break;
+        case 2: if (ON(5)) Hud_Image(surface, x + 47, y + 792, 700,layout); break;
+        case 3: if (ON(6)) Hud_Image(surface, x + 27, y + 742, 708,layout); break;
+        case 4: if (ON(7)) Hud_Image(surface, x + 28, y + 755, 716,layout); break;
+        case 5: if (ON(17)) Hud_Image(surface, x + 24, y + 786, 724,layout); break;
+        case 6: if (front >= g_hd_rampOn && ON(0)) Hud_Image(surface, x + 33, y + 809, 732,layout); break;
+        case 7: if (ON(1)) Hud_Image(surface, x + 61, y + 809, 740,layout); break;
+        case 8: if (ON(18)) Hud_Image(surface, x + 61, y + 734, 748,layout); break;
         case 9:
-            if (RAMP(16164) >= g_hd_rampOn && ON(9) == 1) {
-                Hud_Image(surface, x + 41, y + 786, 756);
-                Hud_Image(surface, x + 103, y + 786, 756);
-                Hud_Image(surface, x + 126, y + 786, 756);
+            if (wheels >= g_hd_rampOn && ON(9) == 1) {
+                Hud_Image(surface, x + 41, y + 786, 756,layout);
+                Hud_Image(surface, x + 103, y + 786, 756,layout);
+                Hud_Image(surface, x + 126, y + 786, 756,layout);
             }
             break;
         case 10:
-            if (RAMP(16164) >= g_hd_rampOn && ON(9) == 2) {
-                Hud_Image(surface, x + 41, y + 786, 764);
-                Hud_Image(surface, x + 103, y + 786, 764);
-                Hud_Image(surface, x + 126, y + 786, 764);
+            if (wheels >= g_hd_rampOn && ON(9) == 2) {
+                Hud_Image(surface, x + 41, y + 786, 764,layout);
+                Hud_Image(surface, x + 103, y + 786, 764,layout);
+                Hud_Image(surface, x + 126, y + 786, 764,layout);
             }
             break;
-        case 11: if (ON(13)) Hud_Image(surface, x + 71, y + 785, 772); break;
-        case 12: if (ON(2)) Hud_Image(surface, x + 117, y + 726, 780); break;
-        case 13: if (ON(15)) Hud_Image(surface, x + 21, y + 747, 788); break;
-        case 14: if (ON(16)) Hud_Image(surface, x + 117, y + 754, 796); break;
-        case 15: if (ON(10)) Hud_Image(surface, x + 89, y + 754, 804); break;
-        case 16: if (ON(12)) Hud_Image(surface, x + 89, y + 809, 812); break;
-        case 17: if (ON(8)) Hud_Image(surface, x + 89, y + 726, 820); break;
-        case 18: if (ON(11)) Hud_Image(surface, x + 38, y + 737, 828); break;
+        case 11: if (ON(13)) Hud_Image(surface, x + 71, y + 785, 772,layout); break;
+        case 12: if (ON(2)) Hud_Image(surface, x + 117, y + 726, 780,layout); break;
+        case 13: if (ON(15)) Hud_Image(surface, x + 21, y + 747, 788,layout); break;
+        case 14: if (ON(16)) Hud_Image(surface, x + 117, y + 754, 796,layout); break;
+        case 15: if (ON(10)) Hud_Image(surface, x + 89, y + 754, 804,layout); break;
+        case 16: if (ON(12)) Hud_Image(surface, x + 89, y + 809, 812,layout); break;
+        case 17: if (ON(8)) Hud_Image(surface, x + 89, y + 726, 820,layout); break;
+        case 18: if (ON(11)) Hud_Image(surface, x + 38, y + 737, 828,layout); break;
         }
     }
-    if (!(RAMP(16060) >= g_hd_rampLow))
-        Hud_Image(surface, x + 33, y + 809, 728);
-    if (!(RAMP(16216) >= g_hd_rampOn))
-        Hud_Image(surface, x + 44, y + 791, 688);
+    if (!(front >= g_hd_rampLow))
+        Hud_Image(surface, x + 33, y + 809, 728,layout);
+    if (!(lamp >= g_hd_rampOn))
+        Hud_Image(surface, x + 44, y + 791, 688,layout);
     if (F(BYTE, veh, 15508) & 3)
-        Hud_Image(surface, x + 41, y + 786, 752);
+        Hud_Image(surface, x + 41, y + 786, 752,layout);
     if (F(BYTE, veh, 15508) & 12)
-        Hud_Image(surface, x + 103, y + 786, 752);
+        Hud_Image(surface, x + 103, y + 786, 752,layout);
     if (F(BYTE, veh, 15508) & 48)
-        Hud_Image(surface, x + 126, y + 786, 752);
+        Hud_Image(surface, x + 126, y + 786, 752,layout);
     if (F(int, veh, 15504) > 0)
-        Hud_Image(surface, x + 34, y + 773, 832);
+        Hud_Image(surface, x + 34, y + 773, 832,layout);
     if (F(int, veh, 15512) > 0)
-        Hud_Image(surface, x + 34, y + 763, 840);
+        Hud_Image(surface, x + 34, y + 763, 840,layout);
     if (CallVirt<int>(F(BYTE*, g_hd_game, 616), 64) > 3)
-        Hud_Image(surface, x + 27, y + 742, 704);
+        Hud_Image(surface, x + 27, y + 742, 704,layout);
     if (CallVirt<int>(F(BYTE*, g_hd_game, 616), 68) > 0)
-        Hud_Image(surface, x + 24, y + 786, 720);
+        Hud_Image(surface, x + 24, y + 786, 720,layout);
 #undef ON
-#undef RAMP
+}
+
+void __cdecl Hud_DrawServiceLights(BYTE* surface, int x, int y, BYTE* panel)
+{
+    DrawEquipmentDiagram(surface, x, y, 1, panel);
+}
+
+void __cdecl Hud_DrawLights(BYTE* surface, int x, int y, int alt)
+{
+    DrawEquipmentDiagram(surface, x, y, alt, nullptr);
 }
 
 // $L_5756f0: the overlays over the game screen: the key list, the car list or the scores, and the player's
 // status panel (cargo/profit bars, current orders, load gauges and the dashboard)
+void __cdecl Dd_CopySizedSprite(int,int,int,int,int,int,BYTE*,int,int);
+void __cdecl Font_DrawMessageAtScale(BYTE*,int,int,int,BYTE*,const BYTE*,DWORD,int,float);
+
+extern "C" unsigned __cdecl Player_CarriedOrderCount(BYTE* player);
+
+static bool WideInformationPanel(BYTE* surface,BYTE* image,int width)
+{
+    BYTE* root = F(BYTE*,surface,96);
+    if (!root) root = surface;
+    return F(WORD,root,0)>=1600 && F(WORD,root,2)>=1200 && F(int,surface,116)==1 &&
+        image && F(BYTE*,image,72) && F(WORD,image,20)==width && F(WORD,image,22)==1200 &&
+        panel_text::EnhancedFontsEnabled();
+}
+
+static void PanelBands(BYTE* surface,BYTE* image,const int* src,const int* dst,int count,
+                       int top,int bottom,int destTop,int destBottom,int originX=g_hd_x,int originY=g_hd_y)
+{
+    int clipTop = HudPanelClipTop(surface);
+    if (destTop+originY<clipTop) {
+        int skip = clipTop-originY-destTop;
+        if (skip>=destBottom-destTop) return;
+        top += skip*(bottom-top)/(destBottom-destTop);
+        destTop += skip;
+    }
+    if (F(BYTE*,surface,96)) {
+        originX += F(int,surface,100);
+        originY += F(int,surface,104);
+    }
+    for (int i=0; i<count; ++i)
+        DrawPanelArt(src[i],top,originX+dst[i],originY+destTop,src[i+1]-src[i],
+                           bottom-top,image,dst[i+1]-dst[i],destBottom-destTop,
+                     F(WORD,F(BYTE*,surface,96) ? F(BYTE*,surface,96) : surface,2));
+}
+
+static void PanelLabel(BYTE* surface,int x,int y,int available,BYTE* font,const char* text,bool wide,int color=6)
+{
+    if (!font || !text) return;
+    if (!wide) {
+        Text_Draw((int)surface,x,y,font,text,color,0);
+        return;
+    }
+    // Special keyboard symbols and the flashing cargo warning have their own game glyphs.
+    bool ordinary = font != g_hd_font2;
+    for (const unsigned char* p=(const unsigned char*)text; ordinary && *p; ++p)
+        ordinary = *p>=32;
+    if (ordinary && panel_text::Draw(surface,x,y+2,available,text,0xffffff)) return;
+    int width=Font_TextWidth(font,0,text);
+    float scale=1.5625f;
+    if (width*scale>available && width) scale=float(available)/width;
+    Font_DrawMessageAtScale(surface,x,y,width+1,font,(const BYTE*)text,color,0,scale);
+}
+
+void __cdecl Notice_DrawPanelMessage(int left);
+
 void __cdecl Hud_DrawOverlays()
 {
     BYTE* dev = g_hd_device;
     (*(int(__stdcall**)(BYTE*, int, int))(*(BYTE**)dev + 80))(dev, 14, 1);
     BYTE* surf = F(BYTE*, g_hd_mainView, 12);
+    const int panelTop = HudPanelClipTop(surf);
     Ai_DebugOverlay((WORD*)surf);
     int n = 0;
     BYTE* w = g_hd_wnd;
     if (F(int, w, 1292) && F(BYTE*, w, 1356) == g_hd_mainView)
         Map_Draw((BYTE*)g_hd_6ce4f8, 0, surf, F(int, w, 1292) - 1);
 
+    keyPanelWidth=0;
     if (F(int, g_hd_wnd, 1296)) {
         Screen_DrawBackdrop();
-        Bitmap_Draw(surf, g_hd_x, g_hd_y, g_hd_bmpKeys);
-        int xx = g_hd_x + 25, yy = g_hd_y + 462;
+        BYTE* plate=g_hd_bmpKeys;
+        BYTE* root=F(BYTE*,surf,96);
+        HudPanelLayout layout={F(WORD,root ? root : surf,2),root ? F(int,surf,104) : 0};
+        bool scaled=F(int,surf,116)==1 && panel_text::EnhancedFontsEnabled() &&
+            plate && F(BYTE*,plate,72) && F(WORD,plate,20)==415 && F(WORD,plate,22)==1200;
+        if (scaled) {
+            layout.bitmap(surf,g_hd_x,g_hd_y,plate,panelTop);
+            keyPanelWidth=layout.size(415);
+        } else DrawHudPanelBitmap(surf,g_hd_x,g_hd_y,plate,panelTop);
+        auto entry = [&](const char* name,const char* binding,BYTE* font,int index) {
+            int x=g_hd_x+25+(index/18)*170;
+            int baseline=g_hd_y+472+(index%18)*20;
+            if (scaled) {
+                if (font==g_hd_font2 ||
+                    !panel_text::DrawRowLabel(surf,layout.x(x),layout.y(baseline-17),
+                                              layout.size(105),layout.size(20),name,0xffffff,layout.size(15),layout.size(105)))
+                    layout.label(surf,x,baseline,105,font,name,0xffffff,15);
+                layout.label(surf,x+111,baseline+2,49,font,binding,0xffffff,15);
+            } else {
+                Text_Draw((int)surf,x,baseline,font,name,6,0);
+                Text_Draw((int)surf,x+111,baseline,font,binding,6,0);
+            }
+        };
+        auto fixedEntry = [&](int id,const char* binding,int index) {
+            entry(CallC<const char*>(FUN_5d2e50,id,6,0),binding,(BYTE*)g_fontMenu,index);
+        };
         int* keys = (int*)(g_hd_wnd + 528);
         for (BYTE* node = F(BYTE*, F(BYTE*, g_hd_wnd, 524), 288); node; node = Node_Next(node, 0)) {
             int key = F(int, node, 28) - 1000;
-            int ly = yy + n % 18 * 20 + 10;
-            int lx = xx + n / 18 * 170;
-            Text_Draw((int)surf, lx, ly, g_hd_font, F(const char*, node, 12), 6, 0);
-            Text_Draw((int)surf, lx + 111, ly, g_hd_font, ((const char**)g_hd_keyNames)[keys[key]], 6, 0);
+            entry(F(const char*,node,12),((const char**)g_hd_keyNames)[keys[key]],g_hd_font,n);
             n++;
         }
-        Menu_DrawEntry((int)surf, xx, yy, 97, s_hd_67c430, n++);
-        Menu_DrawEntry((int)surf, xx, yy, 32, s_hd_67c42c, n++);
-        Menu_DrawEntry((int)surf, xx, yy, 31, s_hd_67c424, n++);
-        Menu_DrawEntry((int)surf, xx, yy, 84, s_hd_67c41c, n++);
-        Menu_DrawEntry((int)surf, xx, yy, 16, s_hd_67c418, n++);
-        Menu_DrawEntry((int)surf, xx, yy, 20, s_hd_67c414, n++);
-        Menu_DrawEntry((int)surf, xx, yy, 19, s_hd_67c410, n++);
-        Menu_DrawEntry((int)surf, xx, yy, 66, s_hd_67c40c, n++);
-        Menu_DrawEntry((int)surf, xx, yy, 106, s_hd_67c408, n++);
-        Menu_DrawEntry((int)surf, xx, yy, 107, s_hd_67c404, n++);
-        Menu_DrawEntry((int)surf, xx, yy, 104, s_hd_67c400, n++);
-        Menu_DrawEntry((int)surf, xx, yy, 105, s_hd_67c3fc, n++);
-        Menu_DrawEntry((int)surf, xx, yy, 14, s_hd_67c3f8, n++);
-        Menu_DrawEntry((int)surf, xx, yy, 108, s_hd_67c3f0, n);
+        fixedEntry(97, s_hd_67c430, n++);
+        fixedEntry(32, s_hd_67c42c, n++);
+        fixedEntry(31, s_hd_67c424, n++);
+        fixedEntry(84, s_hd_67c41c, n++);
+        fixedEntry(16, s_hd_67c418, n++);
+        fixedEntry(20, s_hd_67c414, n++);
+        fixedEntry(19, s_hd_67c410, n++);
+        fixedEntry(66, s_hd_67c40c, n++);
+        fixedEntry(106, s_hd_67c408, n++);
+        fixedEntry(107, s_hd_67c404, n++);
+        fixedEntry(104, s_hd_67c400, n++);
+        fixedEntry(105, s_hd_67c3fc, n++);
+        fixedEntry(14, s_hd_67c3f8, n++);
+        fixedEntry(108, s_hd_67c3f0, n);
+        if (scaled) Notice_DrawPanelMessage(keyPanelWidth);
     }
 
+    if (!F(int,g_hd_wnd,1284) || F(int,g_hd_wnd,1316)) {
+        rankingOffset=rankingLimit=rankingWheel=0;
+        ReleaseRankingMouse();
+    }
     if (F(int, g_hd_wnd, 1284)) {
         Screen_DrawBackdrop();
         if (F(int, g_hd_wnd, 1316) == 0) {
-            Bitmap_Draw(surf, g_hd_x, g_hd_y, g_hd_bmpCars);
-            CarList_Draw(surf, g_hd_x + 17, g_hd_y + 471, 10);
+            BYTE* plate=g_hd_bmpCars;
+            bool columns=plate && F(BYTE*,plate,72) && F(WORD,plate,20)==415 && F(WORD,plate,22)==1200;
+            if (WideInformationPanel(surf,plate,415)) {
+                static const int requested=GetPrivateProfileIntA("ENV","RankingScalePercent",150,g_pApp->m_iniFile);
+                BYTE* root=F(BYTE*,surf,96);
+                int height=F(WORD,root ? root : surf,2);
+                rankingPercent=MulDiv(requested==130 ? 130 : 150,height,1200);
+            } else rankingPercent=100;
+            int left=g_hd_x, top=g_hd_y+600-RankingPixels(600);
+            BYTE* parent=F(BYTE*,surf,96);
+            if (rankingPercent!=100 && parent) top+=(F(WORD,parent,2)-1200)/2;
+            if (rankingPercent!=100) {
+                // Only sample the part of the vertically centered plate visible in the driving view.
+                const int src[]={0,415}, dst[]={0,RankingPixels(415)};
+                int upper=(std::max)(top,panelTop);
+                int lower=(std::min)(top+RankingPixels(1200),int(F(WORD,surf,2)));
+                int first=MulDiv(upper-top,100,rankingPercent);
+                int last=MulDiv(lower-top,100,rankingPercent);
+                if (upper<lower) PanelBands(surf,plate,src,dst,1,first,last,upper,lower,left,0);
+            } else DrawHudPanelBitmap(surf,left,top,plate,panelTop);
+            if (columns) {
+                // Borrow a blank strip for rank. Shift the intact name and share headers
+                // together and reclaim their extra space from the hired-count column.
+                const int blank[]={50,68}, rank[]={RankingPixels(50),RankingPixels(77)};
+                const int stock[]={49,208,221,271,284}, grid[]={RankingPixels(77),RankingPixels(236),RankingPixels(238),RankingPixels(281),RankingPixels(284)};
+                PanelBands(surf,plate,blank,rank,1,450,802,RankingPixels(450),RankingPixels(802),left,top);
+                PanelBands(surf,plate,stock,grid,4,450,802,RankingPixels(450),RankingPixels(802),left,top);
+                RankingCell(surf,left+RankingPixels(50),top+RankingPixels(451),RankingPixels(26),RankingPixels(19),"#",0xe5eee0);
+            }
+            DrawCampaignRanking(surf, left+RankingPixels(17),top+RankingPixels(471),columns);
+            if (columns) Notice_DrawPanelMessage(left+RankingPixels(415));
         } else {
-            Bitmap_Draw(surf, g_hd_x, g_hd_y, g_hd_bmpScores);
-            Scores_Draw(surf, g_hd_x + 17, g_hd_y + 545);
+            BYTE* plate=g_hd_bmpScores;
+            if (plate && F(BYTE*,plate,72) && F(int,surf,116)==1 && panel_text::EnhancedFontsEnabled()) {
+                BYTE* root=F(BYTE*,surf,96);
+                HudPanelLayout layout={F(WORD,root ? root : surf,2),root ? F(int,surf,104) : 0};
+                layout.bitmap(surf,g_hd_x,g_hd_y,plate,panelTop);
+                // The stock formatter starts its second set of scores 181 pixels to the right.
+                if (g_scoreCount>4) layout.bitmap(surf,g_hd_x+181,g_hd_y,plate,panelTop);
+                DrawScoreFields(g_hd_x+17,g_hd_y+545,[&](int x,int y,int width,const char* text,bool) {
+                    if (!panel_text::DrawRowLabel(surf,layout.x(x),layout.y(y-15),layout.size(width),
+                            layout.size(20),text,0xffffff,layout.size(15),layout.size(width)))
+                        layout.label(surf,x,y,width,(BYTE*)g_fontMenu,text,0xffffff,15);
+                });
+            } else {
+                DrawHudPanelBitmap(surf,g_hd_x,g_hd_y,plate,panelTop);
+                DrawScores(surf,g_hd_x+17,g_hd_y+545,true);
+            }
         }
     }
 
+    orderPanelWidth = 0;
     if (F(int, g_hd_wnd, 1288)) {
         Screen_DrawBackdrop();
         int r[4] = {0, 0, 0, 0};        // left, top, right, bottom
         int load1 = 0, load2 = 0;
-        Bitmap_Draw(surf, g_hd_x, g_hd_y, g_hd_bmpStatus);
-        int bx = g_hd_x + 17, by = g_hd_y + 492;
-        BYTE pd[192];
+        bool wide = WideInformationPanel(surf,g_hd_bmpStatus,215);
         int id;
         Player_CarId(&id);
+        bool enhanced = F(int,surf,116)==1 && panel_text::EnhancedFontsEnabled();
+        unsigned orderCount = enhanced ? Player_CarriedOrderCount((BYTE*)id) : 0;
+        int slots = orderCount >= 3 ? 3 : (orderCount == 2 ? 2 : 1);
+        BYTE* orderPlate = nullptr;
+        bool grid=false;
+        if (enhanced) {
+            auto findPlate=[&](const char* pattern) {
+                char texture[32];
+                sprintf(texture,pattern,slots);
+                BYTE* plate=Objects_Find(texture);
+                if (!plate) { texture[3]='5'; plate=Objects_Find(texture); }
+                return plate;
+            };
+            orderPlate=findPlate("m_16\\f3grid%d.txr");
+            grid=orderPlate!=nullptr;
+            if (!grid) orderPlate=findPlate("m_16\\f3orders%d.txr");
+            // Older private archives contain only the two- and three-row textures.
+            if (!orderPlate && slots == 1) {
+                slots = 2;
+                orderPlate = Objects_Find("m_16\\f3orders2.txr");
+                if (!orderPlate) orderPlate = Objects_Find("m_15\\f3orders2.txr");
+            }
+        }
+        bool table = orderPlate && F(BYTE*,orderPlate,72) && F(WORD,orderPlate,20)==267 && F(WORD,orderPlate,22)==1200;
+        BYTE* root=F(BYTE*,surf,96);
+        HudPanelLayout layout={F(WORD,root ? root : surf,2),root ? F(int,surf,104) : 0};
+        if (table) {
+            wide=true;
+            orderPanelWidth=layout.size(267);
+        }
+        int firstOrderY = g_hd_y + (grid ? 582-44*slots : 604-60*slots);
+        int portraitY = table ? firstOrderY-126 : g_hd_y+405-(wide ? 16 : 0);
+        int centerX = g_hd_x + (wide ? 26 : 0);
+        if (table) layout.bitmap(surf,g_hd_x,g_hd_y,orderPlate,panelTop);
+        else if (wide) {
+            const int src[] = {0,15,175,180,215};
+            const int dst[] = {0,41,201,232,267};
+            PanelBands(surf,g_hd_bmpStatus,src,dst,4,0,405,0,389);
+            PanelBands(surf,g_hd_bmpStatus,src,dst,4,405,531,389,515);
+            const int orderSrc[] = {0,17,115,175,215};
+            const int orderDst[] = {0,17,225,226,267};
+            PanelBands(surf,g_hd_bmpStatus,orderSrc,orderDst,4,531,556,515,556);
+            PanelBands(surf,g_hd_bmpStatus,src,dst,4,556,1200,556,1200);
+        } else DrawHudPanelBitmap(surf,g_hd_x,g_hd_y,g_hd_bmpStatus,panelTop);
+        int bx = centerX + 17, by = g_hd_y + 492;
+        BYTE pd[192];
+        Player_CarId(&id);
         Ai_GetPlayerData((BYTE*)id, pd);
-        Font_DrawText(surf, bx + 2, by, 148, g_hd_font, g_hd_6cecd8 + 632, 5, 0);
-        Font_DrawText(surf, bx + 30, by + 228, 145, g_hd_font, F(BYTE*, pd, 20), 5, 0);
+        if (table) layout.label(surf,bx+2,portraitY+87,148,g_hd_font,(const char*)g_hd_6cecd8+632,0xffffff,16);
+        else Font_DrawText(surf, bx + 2, portraitY+87, 148, g_hd_font, g_hd_6cecd8 + 632, 5, 0);
+        if (table) {
+            layout.label(surf,bx+3,g_hd_y+828,152,g_hd_font,F(const char*,pd,20),0xffffff,22);
+        }
+        else Font_DrawText(surf, bx + 30, by + 228, 145, g_hd_font, F(BYTE*, pd, 20), 5, 0);
 
         Player_CarId(&id);
         double value = Player_GetBalance((BYTE*)id);
@@ -2799,23 +3301,34 @@ void __cdecl Hud_DrawOverlays()
             bar1 = 158;
         if (bar2 > 158)
             bar2 = 158;
-        r[0] = bx;
-        r[1] = by + 95;
-        r[2] = bar1 + bx;
-        r[3] = by + 114;
-        Hud_Fill(surf, r, 5);
-        r[0] = bx + 158 - bar2;
-        r[2] = bx + 158;
-        Hud_Fill(surf, r, 6);
+        if (grid) {
+            bar1=MulDiv(bar1,207,158);
+            bar2=MulDiv(bar2,207,158);
+        }
+        int shareLeft=grid ? g_hd_x+17 : bx;
+        int shareRight=shareLeft+(grid ? 207 : 158);
+        r[0] = shareLeft;
+        r[1] = table ? g_hd_y+697 : by+95;
+        r[2] = bar1 + shareLeft;
+        r[3] = table ? g_hd_y+703 : by+114;
+        Hud_Fill(surf, r, 5,table ? &layout : nullptr);
+        r[0] = shareRight - bar2;
+        r[2] = shareRight;
+        Hud_Fill(surf, r, 6,table ? &layout : nullptr);
 
         char buf[160];
         Player_CarId(&id);
-        sprintf(buf, s_hd_intFmt, (int)Player_GetBalance((BYTE*)id));
-        Text_Draw((int)surf, g_hd_x + 23, g_hd_y + 605, (BYTE*)(Messages_Get1288()), buf, 5, 0);
+        panel_money::Format(buf,Player_GetBalance((BYTE*)id),table);
+        if (table) {
+            layout.label(surf,g_hd_x+20,g_hd_y+655,201,g_hd_font,buf,panel_text::moneyColor,22);
+        }
+        else Text_Draw((int)surf,centerX+23,g_hd_y+605,(BYTE*)Messages_Get1288(),buf,5,0);
         Player_CarId(&id);
-        sprintf(buf, s_hd_intFmt, (int)Player_CargoValueOf((BYTE*)id));
-        int width = Font_TextWidth(g_hd_font, 0, buf);
-        Text_Draw((int)surf, r[2] - width - 5, g_hd_y + 605, (BYTE*)(Messages_Get1288()), buf, 5, 0);
+        panel_money::Format(buf,Player_CargoValueOf((BYTE*)id),table);
+        if (table) {
+            layout.label(surf,g_hd_x+20,g_hd_y+698,201,g_hd_font,buf,panel_text::moneyColor,20);
+        }
+        else Text_Draw((int)surf,r[2]-Font_TextWidth(g_hd_font,0,buf)-5,g_hd_y+605,(BYTE*)Messages_Get1288(),buf,5,0);
 
         // the order info (+0 merchandise, +8 amount, +100/+104/+112 texts, +120/+128 doubles; vectors at
         // +52/+64/+76/+88 that it owns)
@@ -2839,14 +3352,30 @@ void __cdecl Hud_DrawOverlays()
         F(int, oi, 180) = 1072693248;
         F(BYTE, oi, 184) = 0;
         Player_CarId(&id);
+        int cityWidth = 201;
         if (Ai_GetPlayerOrderInfo((BYTE*)id, 0, oi) == 0) {
-            sprintf(buf, s_hd_intFmt, (int)F(double, oi, 120));
-            Text_Draw((int)surf, bx + 110, by + 60, g_hd_font, buf, 4, 0);
-            r[0] = g_hd_x + 17;
-            r[2] = (int)(F(double, oi, 128) * g_hd_orderScale / F(double, oi, 120) + r[0]);
-            r[1] = g_hd_y + 557;
-            r[3] = g_hd_y + 565;
-            Hud_Fill(surf, r, 5);
+            if (!table) {
+                panel_money::Format(buf,F(double,oi,120),false);
+                int priceWidth = Font_TextWidth(g_hd_font,0,buf);
+                if (wide && panel_text::Draw(surf,g_hd_x+223,by+64,74,buf,0xffffff,true)) {
+                    cityWidth -= 80;
+                } else {
+                    if (wide) cityWidth -= priceWidth+6;
+                    Text_Draw((int)surf,wide ? g_hd_x+223-priceWidth : bx+110,by+(wide ? 62 : 60),g_hd_font,buf,4,0);
+                }
+            }
+            r[0] = centerX + 17;
+            r[2] = (int)((F(double,oi,120)>0 ? F(double,oi,128)*g_hd_orderScale/F(double,oi,120) : 0) + r[0]);
+            r[1] = g_hd_y + (table ? 605 : 557);
+            r[3] = g_hd_y + (table ? 611 : 565);
+            if (grid) {
+                double fraction=F(double,oi,120)>0 ? F(double,oi,128)/F(double,oi,120) : 0;
+                r[0]=g_hd_x+70;
+                r[2]=r[0]+int(151*(std::min)(1.,(std::max)(0.,fraction)));
+                r[1]=g_hd_y+594;
+                r[3]=g_hd_y+601;
+            }
+            Hud_Fill(surf, r, 5,table ? &layout : nullptr);
         }
         int listed = 0;
         BYTE mp[40];
@@ -2858,54 +3387,79 @@ void __cdecl Hud_DrawOverlays()
             Ai_GetMerchandiseProperties(F(int, oi, 0), mp);
             load1 = (int)(F(double, mp, 16) * F(double, oi, 8) * g_hd_loadScale / F(double, pd, 176) + load1);
             load2 = (int)(F(double, mp, 24) * F(double, oi, 8) * g_hd_loadScale / F(double, pd, 168) + load2);
-            if (listed == 0) {
+            if (listed == 0 || (table && idx < 3)) {
                 BYTE st[19 * 16];
                 Hud_InitLights(st);
                 Player_CarId(&id);
                 Player_GetState((BYTE*)id, st);
-                if (F(int, st, 160) && F(int, oi, 104)) {
-                    Sound_Play(F(BYTE*, g_hd_messages, 1284), 0, 1.0f, 1.0f, 1);
-                    if ((int)(Tsc_Now() * g_hd_msec) % 2)
-                        Text_Draw((int)surf, bx + 3, by + 52, g_hd_font2, F(const char*, oi, 104), 4, 0);
-                    else
-                        Text_Draw((int)surf, bx + 3, by + 52, g_hd_font, F(const char*, oi, 100), 4, 0);
-                } else
-                    Text_Draw((int)surf, bx + 3, by + 52, g_hd_font, F(const char*, oi, 100), 4, 0);
-                Text_Draw((int)surf, bx + 3, by + 64, g_hd_font, F(const char*, oi, 112), 4, 0);
+                bool alternate = !idx && F(int,st,160) && F(int,oi,104);
+                if (alternate) {
+                    Sound_Play(F(BYTE*,g_hd_messages,1284),0,1.f,1.f,1);
+                    alternate = (int)(Tsc_Now()*g_hd_msec)%2 != 0;
+                }
+                BYTE* font = alternate ? g_hd_font2 : g_hd_font;
+                const char* cargo = F(const char*,oi,alternate ? 104 : 100);
+                const char* city = F(const char*,oi,112);
+                if (grid) {
+                    int y=firstOrderY+44*int(idx);
+                    layout.label(surf,g_hd_x+21,y+21,199,font,cargo,0xffffff,17);
+                    layout.label(surf,g_hd_x+21,y+43,102,g_hd_font,city,0xffffff,16);
+                    panel_money::Format(buf,F(double,oi,120),true);
+                    layout.label(surf,g_hd_x+220,y+43,92,g_hd_font,buf,panel_text::moneyColor,16,true);
+                } else if (table) {
+                    int y = firstOrderY + 60*int(idx);
+                    layout.label(surf,g_hd_x+20,y+16,200,font,cargo,0xffffff,16);
+                    layout.label(surf,g_hd_x+20,y+35,200,g_hd_font,city,0xffffff,16);
+                    panel_money::Format(buf,F(double,oi,120),true);
+                    layout.label(surf,g_hd_x+221,y+56,200,g_hd_font,buf,panel_text::moneyColor,16,true);
+                } else if (wide) {
+                    PanelLabel(surf,g_hd_x+19,by+42,204,font,cargo,true);
+                    PanelLabel(surf,g_hd_x+19,by+62,cityWidth,g_hd_font,city,true);
+                } else {
+                    Text_Draw((int)surf,bx+3,by+52,font,cargo,4,0);
+                    Text_Draw((int)surf,bx+3,by+64,g_hd_font,city,4,0);
+                }
             }
             listed = 1;
         }
 
+        if (table) {
+            by += 98;
+            // An overloaded vehicle can exceed the printed scale.
+            load1 = load1 < 0 ? 0 : (load1 > 76 ? 76 : load1);
+            load2 = load2 < 0 ? 0 : (load2 > 76 ? 76 : load2);
+        }
         // the load gauges: two pairs of bars, the load and the ramp positions
         r[0] = bx;
         r[1] = by + 136;
         r[2] = bx + load1;
         r[3] = by + 144;
-        Hud_Fill(surf, r, 5);
+        Hud_Fill(surf, r, 5,table ? &layout : nullptr);
         r[2] = (int)((double)Ramp_Position(Hud_Vehicle() + 16164, 0) * g_hd_gauge + r[0]);
         r[1] = by + 166;
         r[3] = by + 174;
-        Hud_Fill(surf, r, 5);
+        Hud_Fill(surf, r, 5,table ? &layout : nullptr);
         r[2] = (int)((double)Ramp_Position(Hud_Vehicle() + 16060, 0) * g_hd_gauge + r[0]);
         r[1] = by + 196;
         r[3] = by + 204;
-        Hud_Fill(surf, r, 5);
+        Hud_Fill(surf, r, 5,table ? &layout : nullptr);
         r[0] = bx + 79;
         r[1] = by + 136;
         r[2] = bx + 79 + load2;
         r[3] = by + 144;
-        Hud_Fill(surf, r, 5);
+        Hud_Fill(surf, r, 5,table ? &layout : nullptr);
         r[2] = (int)((double)Ramp_Position(Hud_Vehicle() + 16216, 0) * g_hd_gauge + r[0]);
         r[1] = by + 166;
         r[3] = by + 174;
-        Hud_Fill(surf, r, 5);
+        Hud_Fill(surf, r, 5,table ? &layout : nullptr);
         r[2] = (int)(((double)g_hd_64c250 - F(float, Hud_Vehicle(), 15552)) * g_hd_gauge + r[0]);
         r[1] = by + 196;
         r[3] = by + 204;
-        Hud_Fill(surf, r, 5);
+        Hud_Fill(surf, r, 5,table ? &layout : nullptr);
 
-        Hud_DrawLights(surf, g_hd_x, g_hd_y, 0);
-        Bitmap_Draw(surf, g_hd_x + 17, g_hd_y + 422, F(BYTE*, g_hd_images, 672));
+        DrawEquipmentDiagram(surf,centerX,g_hd_y+(table ? 108 : 0),0,nullptr,table ? &layout : nullptr);
+        if (table) layout.bitmap(surf,centerX+17,portraitY+17,F(BYTE*,g_hd_images,672));
+        else Bitmap_Draw(surf, centerX + 17, portraitY+17, F(BYTE*, g_hd_images, 672));
         for (int v = 88; v >= 52; v -= 12)
             if (unsigned size = F(BYTE*, oi, v + 8) - F(BYTE*, oi, v))
                 Ai_PoolFree(F(BYTE*, oi, v), size);
@@ -2948,6 +3502,8 @@ extern "C" int __fastcall Car_53fcd0(BYTE* self, void*, int v);
 extern "C" void __fastcall Car_SetView(BYTE* self, void*, int n);
 extern "C" int __fastcall Car_ApplySetup(BYTE* self, void*, DWORD* p);
 extern "C" void __cdecl Copter_LoadStreams(void* stg);
+extern "C" void __cdecl Messages_RequestPlaceOnLoad(bool savedCampaign);
+extern "C" void __cdecl Messages_TryRestoredPlace();
 extern "C" void FUN_571d20(); KING_ALIAS("_FUN_571d20", "_Copter_LoadStreams")
 extern "C" int __cdecl File_ReadInt(FILE* f);
 extern "C" Matrix* __cdecl Matrix_Multiply(Matrix* out, const Matrix* a, const Matrix* b);
@@ -3269,24 +3825,35 @@ void __fastcall Game_StartWorld(BYTE* self, void*)
             Ai_StartGame((const char*)saved, mode, set);
             if (saved)
                 Ws_Com(saved, 8);
+            if (sub)
+                Ws_Com(sub, 8);
             if (stg)
                 Ws_Com(stg, 8);
             Map_BuildRoads((BYTE*)g_ws_6ce4f8, 0);
         }
     }
 
+    Messages_RequestPlaceOnLoad(g_ws_saveName[0] && !F(int,g_ws_wnd,1316));
     Obj_HookHandlers(self);
     NameHash_Add((BYTE*)g_ws_71e820, 0, (char*)s_ws_67c280, (void*)Terrain_FollowCamera);
     NameHash_Add((BYTE*)g_ws_71e820, 0, (char*)s_ws_67c268, (void*)g_ws_569550);
     BYTE* marine = (BYTE*)operator new(160);
     g_ws_marine = marine ? MarineTask_Construct(marine, 0, g_ws_mainView) : 0;
     const char* dir = F(int, g_ws_wnd, 1316) ? s_ws_676870 : s_ws_676880;
-    FILE* files[3];
+    // TerrainView_Construct reads these three RAW files into the height tables
+    // before returning. Only the decoded heights are needed during driving.
+    struct TileInputs {
+        FILE* files[3] = {};
+        ~TileInputs() {
+            for (FILE* file : files)
+                if (file) fclose(file);
+        }
+    } tiles;
     const char* names[3] = {s_ws_67c258, s_ws_67c23c, s_ws_67c22c};
     for (int k = 0; k < 3; k++) {
         char* path = App_SubPath(F(BYTE*, g_ws_wnd, 1356), 0, dir, names[k]);
-        files[k] = fopen(path, s_ws_rb);
-        if (!files[k])
+        tiles.files[k] = fopen(path, s_ws_rb);
+        if (!tiles.files[k])
             Sys_Fatal(path, s_ws_67c24c);
     }
     BYTE* old = g_ws_terrain;
@@ -3297,7 +3864,7 @@ void __fastcall Game_StartWorld(BYTE* self, void*)
     BYTE* t = (BYTE*)operator new(112);
     if (t) {
         DWORD v[3] = {1163780096, 3314327552u, 0};      // 3550, -4480, 0
-        t = TerrainView_Construct(t, 0, v[0], v[1], v[2], 1161527296, 1161527296, (int)files, 3, (int)g_ws_device);
+        t = TerrainView_Construct(t, 0, v[0], v[1], v[2], 1161527296, 1161527296, (int)tiles.files, 3, (int)g_ws_device);
     }
     g_ws_terrain = t;
     Media_Clear5c4910(self, 0);
@@ -3791,8 +4358,7 @@ KING_VAR(BYTE*, g_cpImg6f33d0, 6f33d0)
 KING_VAR(BYTE, g_cp6f2dd8, 6f2dd8)
 KING_VAR(char*, g_cp6f2da4, 6f2da4)
 KING_VAR(double, g_cp6f2da8, 6f2da8)
-KING_VAR(int, g_cp6f2db0, 6f2db0)
-KING_VAR(int, g_cp6f2db4, 6f2db4)
+KING_VAR(double, g_cpVehiclePrice, 6f2db0)
 KING_VAR(double, g_cp6f2db8, 6f2db8)
 KING_VAR(int, g_cp6f2dc0, 6f2dc0)
 KING_VAR(int, g_cp6f2dd0, 6f2dd0)
@@ -3836,6 +4402,150 @@ static void Cp_Text(int x, int y, BYTE* font, const char* text, int align = 5)
     Text_Draw((int)(F(BYTE*, g_cp696ca0, 12)), x, y, font, text, align, 0);
 }
 
+extern "C" int __cdecl Ai_KioskRingBoard(int* seconds, int* opponents);
+
+namespace {
+constexpr int kioskWidth=385;
+
+struct KioskLayout {
+    BYTE* surface;
+    int height, offsetX, viewportTop, bottom;
+    bool scaled;
+
+    int size(int value) const { return MulDiv(value,height,768); }
+    int x(int value) const { return offsetX+size(value); }
+    int y(int value) const { return size(value)-viewportTop; }
+
+    void text(int left,int top,int width,int rowHeight,const char* caption) const
+    {
+        if (width<=0 || !caption || !*caption) return;
+        if (scaled && panel_text::DrawRowLabel(surface,x(left),y(top),
+                x(left+width)-x(left),y(top+rowHeight)-y(top),caption,0xffffff,size(15))) return;
+        const int natural=Font_TextWidth(g_cpFont,0,caption);
+        if (!natural) return;
+        const int fontHeight=F(int,g_cpFont,20);
+        float factor=(std::min)(scaled ? float(size(15))/fontHeight : 1.f,float(size(width))/natural);
+        const int baseline=y(top)+(size(rowHeight)+int(fontHeight*factor+.5f))/2;
+        Font_DrawMessageAtScale(surface,x(left),baseline,natural+1,g_cpFont,
+                                (const BYTE*)caption,5,0,factor);
+    }
+
+    void band(BYTE* image,int sourceTop,int sourceBottom,int destTop) const
+    {
+        const int rows=sourceBottom-sourceTop;
+        const int limit=destTop+rows;
+        const int visibleTop=(std::max)(destTop,(viewportTop*768+height-1)/height);
+        const int visibleBottom=(std::min)(limit,bottom);
+        if (visibleBottom<=visibleTop) return;
+        DWORD rect[4];
+        Window_GetRect(surface,0,rect);
+        DrawPanelArt(0,sourceTop+visibleTop-destTop,x(0)+rect[0],y(visibleTop)+rect[1],
+                           kioskWidth,visibleBottom-visibleTop,image,
+                           size(kioskWidth),y(visibleBottom)-y(visibleTop),height);
+    }
+};
+}
+
+static int KioskTableEdge(int artY)
+{
+    // Left rule of the freight grid and its continuation around the rim,
+    // sampled every 20 source pixels starting at y=520.
+    static const int edge[] = {42,41,40,39,39,39,40,41,42,43,46,47,50,53,
+                               57,61,66,71,77,83,91,96,104,112,120,130};
+    const int last = int(sizeof(edge)/sizeof(edge[0])) - 1;
+    int offset = (std::max)(0,(std::min)(artY-520,last*20));
+    int index = offset/20;
+    return index == last ? edge[last] :
+        edge[index] + ((edge[index+1]-edge[index])*(offset%20)+10)/20;
+}
+
+static void Cp_KioskNotices(const KioskLayout& layout,int artLeft,int artTop,int y,int townId)
+{
+    BYTE* surface=layout.surface;
+    KioskHireOffer offers[8];
+    int count = Ai_KioskHireOffers(townId, offers, 8);
+    int sites[2], sizes[2] = {}, groups = 0;
+    for (int i = 0; i < count; ++i) {
+        int g = 0;
+        while (g < groups && offers[sites[g]].market != offers[i].market) ++g;
+        if (g == groups) sites[groups++] = i;
+        ++sizes[g];
+    }
+    const int pitch = layout.scaled ? 18 : 16;
+    int height = (2 + (count ? 0 : 1)) * pitch + 10;
+    for (int g = 0; g < groups; ++g) height += (std::max)(sizes[g], 3) * pitch + 4;
+    int x = artLeft;
+    int right = artLeft + 368;
+    bool adjacent = y + height > layout.bottom;
+    if (adjacent) {
+        right = artLeft - 4;
+        x = (std::max)(4-MulDiv(layout.offsetX,768,layout.height),right-354);
+        y = (std::max)(4,layout.bottom-height-4);
+    }
+    auto edge = [&](int row) {
+        return adjacent ? x : artLeft + KioskTableEdge(row-artTop);
+    };
+    auto fill = [&](int l,int t,int r,int b,DWORD color) {
+        // Combine consecutive scanlines with the same left edge.
+        for (int row=t; row<=b;) {
+            int begin=row;
+            int left=l+(l==x || l==x+1 ? edge(row)-x : 0);
+            ++row;
+            while (row<=b && (l>x+1 || edge(row)==edge(begin))) ++row;
+            // Direct3D Clear takes an exclusive lower-right corner.
+            const int exclusive = F(int,surface,116) == 1 ? 1 : 0;
+            int rect[] = {layout.x(left),layout.y(begin),layout.x(r+1)-1+exclusive,
+                          layout.y(row)-1+exclusive};
+            Surface_FillRect(surface,rect,color,1);
+        }
+    };
+    auto label = [&](int l,int t,int r,const char* text) {
+        if (l == x) l = (std::max)(edge(t),edge(t+pitch-1));
+        layout.text(l+5,t,r-l-10,pitch,text);
+    };
+    const DWORD rule = 0xff899485, dark = 0xff152022, heading = 0xff35463d;
+    int split = adjacent ? x + (right-x)*40/100 : artLeft + 146;
+    fill(x,y,right,y+height-1,rule);
+    fill(x+1,y+1,right-1,y+pitch+1,heading);
+    label(x,y+2,right,"\xc8\xf9\xf3 \xf0\xe0\xe1\xee\xf2\xf3");
+    y += pitch+3;
+    char line[160];
+    static const char* compass[] = {"\xe2\xee\xf1\xf2\xee\xea", "\xf1\xe5\xe2\xe5\xf0\xee-\xe2\xee\xf1\xf2\xee\xea", "\xf1\xe5\xe2\xe5\xf0", "\xf1\xe5\xe2\xe5\xf0\xee-\xe7\xe0\xef\xe0\xe4", "\xe7\xe0\xef\xe0\xe4", "\xfe\xe3\xee-\xe7\xe0\xef\xe0\xe4", "\xfe\xe3", "\xfe\xe3\xee-\xe2\xee\xf1\xf2\xee\xea"};
+    for (int g = 0; g < groups; ++g) {
+        const auto& site = offers[sites[g]];
+        int bottom = y + (std::max)(sizes[g],3)*pitch + 2;
+        fill(x+1,y,split-1,bottom,dark);
+        fill(split+1,y,right-1,bottom,dark);
+        label(x,y+2,split,site.town);
+        label(x,y+2+pitch,split,site.sector >= 0 ? compass[site.sector] : "\xe2 \xe3\xee\xf0\xee\xe4\xe5");
+        sprintf(line,"%.1f \xea\xec \xee\xf2 \xe1\xe0\xe7\xfb",site.metres/1000.);
+        label(x,y+2+2*pitch,split,line);
+        int top = y+2;
+        for (int i = 0; i < count; ++i) {
+            if (offers[i].market != site.market) continue;
+            if (offers[i].waitMinutes) sprintf(line,"%.32s  (\xee\xf2 %d \xec\xe8\xed)",offers[i].name,offers[i].waitMinutes);
+            else sprintf(line,"%.32s  (\xec\xee\xe3\xf3 \xf3\xe5\xf5\xe0\xf2\xfc)",offers[i].name);
+            label(split,top,right,line);
+            top += pitch;
+        }
+        y = bottom+2;
+    }
+    if (!count) {
+        fill(x+1,y,right-1,y+pitch-1,dark);
+        label(x,y+1,right,"\xcd\xe5\xf2 \xee\xe1\xfa\xff\xe2\xeb\xe5\xed\xe8\xe9");
+        y += pitch+1;
+    }
+    int seconds, opponents;
+    switch (Ai_KioskRingBoard(&seconds,&opponents)) {
+    case 0: sprintf(line,"\xca\xee\xeb\xfc\xf6\xee: \xf1\xe1\xee\xf0 \xf3\xf7\xe0\xf1\xf2\xed\xe8\xea\xee\xe2, \xf1\xee\xef\xe5\xf0\xed\xe8\xea\xee\xe2 %d",opponents); break;
+    case 1: sprintf(line,"\xca\xee\xeb\xfc\xf6\xee: \xe8\xe4\xb8\xf2 \xe3\xee\xed\xea\xe0, \xf1\xee\xef\xe5\xf0\xed\xe8\xea\xee\xe2 %d",opponents); break;
+    case 2: sprintf(line,"\xca\xee\xeb\xfc\xf6\xee: \xe4\xee \xe3\xee\xed\xea\xe8 %d:%02d, \xf1\xee\xef\xe5\xf0\xed\xe8\xea\xee\xe2 %d",seconds/60,seconds%60,opponents); break;
+    default: strcpy(line,"\xca\xee\xeb\xfc\xf6\xee: \xf1\xe5\xe9\xf7\xe0\xf1 \xe3\xee\xed\xee\xea \xed\xe5\xf2"); break;
+    }
+    fill(x+1,y,right-1,y+pitch+2,heading);
+    label(x,y+2,right,line);
+}
+
 static void Cp_Image(int x, int y, BYTE* image)
 {
     Bitmap_Draw(F(BYTE*, g_cp696ca0, 12), x, y, image);
@@ -3846,27 +4556,68 @@ static const char* Cp_Str(int id)
     return (const char*)Table71e858_Get(id);
 }
 
-static void Cp_Notice(int text)
+static void Cp_NoticeText(const char* text)
 {
     BYTE* n = g_cpNotice;
     if (n && F(int, n, 60) == 0)
-        Notice_Set(n, 0, 8, Cp_Str(text));
+        Notice_Set(n, 0, 8, text);
 }
 
-// the lines of an order info below its name at (x, y): price, time, rates and damage
-static void Cp_OrderLines(int x, int y, BYTE* oi, BYTE* mp, char* buf, const char* priceFmt, const char* timeFmt)
+static void Cp_Notice(int id)
 {
-    sprintf(buf, priceFmt, Cp_Int(F(double, oi, 120)));
-    Cp_Text(x, y + 55, g_cpFont, buf);
+    Cp_NoticeText(Cp_Str(id));
+}
+
+static HudPanelLayout Cp_DrawCard(BYTE* image)
+{
+    BYTE* surface = F(BYTE*,g_cp696ca0,12);
+    BYTE* root = F(BYTE*,surface,96);
+    int height = F(WORD,root ? root : surface,2);
+    int viewportTop = root ? F(int,surface,104) : 0;
+    bool textured = image && F(BYTE*,image,72) && F(int,surface,116)==1;
+    HudPanelLayout layout = {textured ? height : 768, viewportTop, 0};
+    if (!textured) layout.viewportTop -= (height-768)/2;
+    layout.offsetX = F(WORD,surface,0) - layout.size(225);
+    noticeRightInset=layout.size(225);
+    if (textured) layout.bitmap(surface,g_hd_x,g_hd_y,image);
+    else if (image) Cp_Image(layout.offsetX,layout.y(g_hd_y),image);
+    return layout;
+}
+
+static void Cp_CardValue(const HudPanelLayout& card, int left, int baseline, int width,
+                         BYTE* font, const char* text, DWORD ink=0xffffff)
+{
+    BYTE* surface = F(BYTE*,g_cp696ca0,12);
+    if (font == g_cpFont && baseline <= 692 &&
+        panel_text::DrawRowLabel(surface,card.x(g_hd_x+left),card.y(g_hd_y+baseline-16),
+                                 card.size(width),card.size(20),text,ink,card.size(15),
+                                 card.height<768 ? width : card.size(width))) return;
+    if (card.height < 768 && font == g_cpFont &&
+        panel_text::DrawScaledField(surface,card.x(g_hd_x+left),card.y(g_hd_y+baseline),
+                                    card.size(width),text,ink,card.size(15),width)) return;
+    card.label(surface,g_hd_x+left,g_hd_y+baseline,width,font,text,ink,15);
+}
+
+static void Cp_OrderValue(const HudPanelLayout& card, int baseline, BYTE* font,
+                          const char* text, DWORD ink=0xffffff)
+{
+    Cp_CardValue(card,125,baseline,82,font,text,ink);
+}
+
+static void Cp_OrderLines(const HudPanelLayout& card, BYTE* oi, BYTE* mp, char* buf, const char* timeFmt)
+{
+    char pay[160];
+    panel_money::Format(pay,F(double,oi,120),true);
+    Cp_OrderValue(card,612,g_cpFont,pay,panel_text::moneyColor);
     int t = Cp_Int(F(double, oi, 136));
     sprintf(buf, timeFmt, t / 60, t % 60);
-    Cp_Text(x, y + 75, g_cpFont, buf);
+    Cp_OrderValue(card,632,g_cpFont,buf);
     sprintf(buf, Cp_Str(70), F(double, oi, 144) * g_cpMsec);
-    Cp_Text(x, y + 95, g_cpFont, buf);
+    Cp_OrderValue(card,652,g_cpFont,buf);
     sprintf(buf, Cp_Str(71), F(int, oi, 152), F(int, oi, 156));
-    Cp_Text(x, y + 115, g_cpFont, buf);
+    Cp_OrderValue(card,672,g_cpFont,buf);
     sprintf(buf, s_cp67ba08, Cp_Int((g_cpOne - F(double, mp, 32)) * g_cp64b6a0));
-    Cp_Text(x, y + 135, g_cpFont, buf);
+    Cp_OrderValue(card,692,g_cpFont,buf);
 }
 
 extern "C" {
@@ -3875,56 +4626,70 @@ extern "C" {
 // orders, 20/25 a present, 24 another vehicle) for the id at +36, then clears the mode
 void __fastcall CopterPanel_Draw(BYTE* self, void*)
 {
-    char buf[136];
+    char buf[160];
     switch (F(int, self, 32)) {
     case 18: {
         if (F(int, self, 36) < 0)
             break;
-        int x = g_cpX, y = g_cpY;
-        Cp_Image(x, y, g_cpImg6f33c8);
-        int tx = x + 103, ty = y + 585;
+        auto card = Cp_DrawCard(g_cpImg6f33c8);
         BYTE st[19 * 16];
         Hud_InitLights(st);
         int id;
         Player_GetState((BYTE*)*Player_CarId(&id), st);
         if (F(int, st, 160) && (g_cp6f2dd8 & 4) && Cp_TimeOdd(1.0))
-            Cp_Text(tx, ty + 15, g_cpFont2, Cp_Str(109));
+            Cp_CardValue(card,103,600,105,g_cpFont2,Cp_Str(109));
         else if (F(int, st, 160) && (g_cp6f2dd8 & 8) && Cp_TimeOdd(1.0))
-            Cp_Text(tx, ty + 15, g_cpFont2, Cp_Str(110));
+            Cp_CardValue(card,103,600,105,g_cpFont2,Cp_Str(110));
         else
-            Cp_Text(tx, ty + 15, g_cpFont, g_cp6f2da4);
-        sprintf(buf, s_cp67ba18, g_cp6f2db0, g_cp6f2db4);
-        Cp_Text(tx, ty + 35, g_cpFont, buf);
+            Cp_CardValue(card,103,600,105,g_cpFont,g_cp6f2da4);
+        panel_money::Format(buf,g_cpVehiclePrice,true);
+        Cp_CardValue(card,103,620,105,g_cpFont,buf,panel_text::moneyColor);
         sprintf(buf, s_cp66c8cc, Cp_Int(g_cp6f2db8));
-        Cp_Text(tx + 45, ty + 55, g_cpFont, buf);
+        Cp_CardValue(card,148,640,61,g_cpFont,buf);
         sprintf(buf, s_cp66c8cc, Cp_Int(g_cp6f2da8));
-        Cp_Text(tx + 45, ty + 75, g_cpFont, buf);
+        Cp_CardValue(card,148,660,61,g_cpFont,buf);
         Cp_Notice(58);
         break;
     }
     case 24: {
         if (F(int, self, 36) < 0)
             break;
-        int x = g_cpX, y = g_cpY;
-        Cp_Image(x, y, g_cpImg6f33cc);
+        auto card = Cp_DrawCard(g_cpImg6f33cc);
         if (g_cp6f2dc0 == g_cpNoCar)
             break;
-        int tx = x + 103, ty = y + 565;
+        auto field=[&](int left,int baseline,int width,const char* text,DWORD ink=0xffffff) {
+            Cp_CardValue(card,left,baseline,width,g_cpFont,text,ink);
+        };
         BYTE info[192];
         Ai_GetPlayerData((BYTE*)g_cp6f2dc0, info);
-        Cp_Text(tx, ty + 15, g_cpFont, F(char*, info, 48));
+        field(103,580,105,F(char*, info, 48));
         sprintf(buf, s_cp67ba18, g_cp6f2dd0, g_cp6f2dd4);
-        Cp_Text(tx, ty + 35, g_cpFont, buf);
-        Cp_Text(tx, ty + 55, g_cpFont, g_cp6f2da4);
-        sprintf(buf, s_cp67ba18, g_cp6f2db0, g_cp6f2db4);
-        Cp_Text(tx, ty + 75, g_cpFont, buf);
+        field(103,600,105,buf);
+        field(103,620,105,g_cp6f2da4);
+        panel_money::Format(buf,g_cpVehiclePrice,true);
+        field(103,640,105,buf,panel_text::moneyColor);
         sprintf(buf, s_cp66c8cc, Cp_Int(g_cp6f2db8));
-        Cp_Text(tx + 44, ty + 95, g_cpFont, buf);
+        field(147,660,61,buf);
         sprintf(buf, s_cp66c8cc, Cp_Int(g_cp6f2da8));
-        Cp_Text(tx + 44, ty + 115, g_cpFont, buf);
+        field(147,680,61,buf);
+        const char* hireNotice = Cp_Str(72);
+        int hirer;
+        Player_CarId(&hirer);
+        if (hirer != g_cpNoCar) {
+            int licences = Ai_LicenceCount((BYTE*)hirer);
+            sprintf(buf, "\xcb\xe8\xf6\xe5\xed\xe7\xe8\xe9 \xf3 \xe2\xe0\xf1: %d", licences);
+            if (!licences)
+                hireNotice = "\xc4\xeb\xff \xed\xe0\xe9\xec\xe0 \xed\xf3\xe6\xed\xe0 \xeb\xe8\xf6\xe5\xed\xe7\xe8\xff";
+            field(45,706,164,buf);
+        }
         int k = Ai_GetPlayerImage((BYTE*)g_cp6f2dc0);
-        Cp_Image(x + 98, g_cpY + 454, F(BYTE*, g_cpImages, k * 4 + 368));
-        Cp_Notice(72);
+        BYTE* portrait=F(BYTE*,g_cpImages,k*4+368);
+        BYTE* surface = F(BYTE*,g_cp696ca0,12);
+        if (portrait && F(BYTE*,portrait,72) && F(int,surface,116)==1)
+            card.bitmap(surface,g_hd_x+98,g_hd_y+454,portrait);
+        else if (portrait)
+            Cp_Image(card.x(g_hd_x+98),card.y(g_hd_y+454),portrait);
+        Cp_NoticeText(hireNotice);
         break;
     }
     case 20:
@@ -3947,16 +4712,14 @@ void __fastcall CopterPanel_Draw(BYTE* self, void*)
         BYTE* oi = pd + 80;
         int merch = F(int, oi, 0);
         if (merch != -1) {
-            int x = g_cpX, y = g_cpY;
-            Cp_Image(x, y, g_cpImg6f33c4);
+            auto card = Cp_DrawCard(g_cpImg6f33c4);
             BYTE mp[40];
             F(int, mp, 0) = 0;
             Ai_GetMerchandiseProperties(merch, mp);
-            int tx = x + 125, ty = y + 557;
-            Cp_Text(tx, ty + 15, g_cpFont, F(char*, oi, 100));
+            Cp_OrderValue(card,572, g_cpFont, F(char*, oi, 100));
             if (Cp_TimeOdd(2.0))
-                Cp_Text(tx, ty + 35, g_cpFont, F(char*, oi, 112));
-            Cp_OrderLines(tx, ty, oi, mp, buf, s_cp66c8cc, s_cp67ba10);
+                Cp_OrderValue(card,592, g_cpFont, F(char*, oi, 112));
+            Cp_OrderLines(card,oi,mp,buf,s_cp67ba10);
         }
         Vec1_Free((BYTE**)(oi + 88), 0);
         VecB_FreeStorage((BYTE**)(oi + 76), 0);
@@ -3967,8 +4730,8 @@ void __fastcall CopterPanel_Draw(BYTE* self, void*)
     case 17: {
         int v = F(int, self, 36);
         if (v % 100 == 0) {
-            Cp_Image(g_cpX, g_cpY, g_cpImg6f33c4);
-            Cp_Text(g_cpX + 100, g_cpY + 732, g_cpFont, Cp_Str(56), 4);
+            auto card = Cp_DrawCard(g_cpImg6f33c4);
+            card.label(F(BYTE*,g_cp696ca0,12),g_hd_x+100,g_hd_y+732,109,g_cpFont,Cp_Str(56),0xffffff,15);
             break;
         }
         BYTE oi[192];
@@ -3977,11 +4740,9 @@ void __fastcall CopterPanel_Draw(BYTE* self, void*)
         Ai_GetOrderInfo(*Player_CarId(&id), v / 100, v % 100, oi);
         int merch = F(int, oi, 0);
         if (merch != -1) {
-            int x = g_cpX, y = g_cpY;
-            Cp_Image(x, y, g_cpImg6f33c4);
-            int tx = x + 125, ty = y + 557;
+            auto card = Cp_DrawCard(g_cpImg6f33c4);
             sprintf(buf, s_cp67ba00, Cp_Str(60), F(int, self, 36) % 100);
-            Cp_Text(x + 100, ty + 175, g_cpFont, buf, 4);
+            card.label(F(BYTE*,g_cp696ca0,12),g_hd_x+100,g_hd_y+732,109,g_cpFont,buf,0xffffff,15);
             BYTE mp[40];
             F(int, mp, 0) = 0;
             Ai_GetMerchandiseProperties(merch, mp);
@@ -3989,11 +4750,11 @@ void __fastcall CopterPanel_Draw(BYTE* self, void*)
             Hud_InitLights(st);
             Player_GetState((BYTE*)*Player_CarId(&id), st);
             if (F(int, st, 160) && F(char*, oi, 104) && Cp_TimeOdd(1.0))
-                Cp_Text(tx, ty + 15, g_cpFont2, F(char*, oi, 104));
+                Cp_OrderValue(card,572, g_cpFont2, F(char*, oi, 104));
             else
-                Cp_Text(tx, ty + 15, g_cpFont, F(char*, oi, 100));
-            Cp_Text(tx, ty + 35, g_cpFont, F(char*, oi, 112));
-            Cp_OrderLines(tx, ty, oi, mp, buf, s_cp677a74, s_cp67b8f8);
+                Cp_OrderValue(card,572, g_cpFont, F(char*, oi, 100));
+            Cp_OrderValue(card,592, g_cpFont, F(char*, oi, 112));
+            Cp_OrderLines(card,oi,mp,buf,s_cp67b8f8);
         }
         if (unsigned size = F(BYTE*, oi, 96) - F(BYTE*, oi, 88))
             Ai_PoolFree(F(BYTE*, oi, 88), size);
@@ -4003,25 +4764,48 @@ void __fastcall CopterPanel_Draw(BYTE* self, void*)
         break;
     }
     case 19: {
-        Cp_Image(g_cpX2 + 2, g_cpY2, g_cpImg6f33d0);
+        BYTE* surface=F(BYTE*,g_cp696ca0,12);
+        BYTE* root=F(BYTE*,surface,96);
+        const int height=F(WORD,root ? root : surface,2);
+        BYTE* image=g_cpImg6f33d0;
+        const bool scaled = F(int,surface,116)==1 && image && F(BYTE*,image,72) &&
+                            F(WORD,image,20)==kioskWidth && F(WORD,image,22)==1200 &&
+                            panel_text::EnhancedFontsEnabled();
+        const int left=scaled ? 0 : F(WORD,surface,0)-kioskWidth;
+        const int panelTop=scaled ? -216 : g_cpY2;
+        const int lift=scaled ? 42 : 0;
+        const KioskLayout layout={surface,scaled ? height : 768,
+            scaled ? F(WORD,surface,0)-MulDiv(kioskWidth,height,768) : 0,
+            scaled && root ? F(int,surface,104) : 0,scaled ? 768 : F(WORD,surface,2),scaled};
+        if (scaled) {
+            noticeRightInset=layout.size(kioskWidth);
+            layout.band(image,0,466,panelTop);
+            layout.band(image,466+lift,1200,panelTop+466);
+            layout.band(image,1200-lift,1200,panelTop+1200-lift);
+        } else Cp_Image(left,panelTop,image);
         // town info: +20 a vector of 192-byte orders, +32 their count, +36 the first
         BYTE ti[48];
         for (int k = 8; k <= 40; k += 4)
             F(int, ti, k) = 0;
         int id;
         Ai_GetTownInfo(*Player_CarId(&id), F(int, self, 36), ti);
-        int x = g_cpX2 + 49;
         int count = F(int, ti, 32);
-        int y = g_cpY2 + 551;
+        int y = panelTop + 551 - lift;
+        const int artTop = panelTop - lift;
         for (int i = 0; i < count; i++, y += 20) {
             BYTE* o = F(BYTE*, ti, 36) + i * 192;
-            Cp_Text(x, y, g_cpFont, F(char*, o, 100));
-            Cp_Text(x + 102, y, g_cpFont, F(char*, o, 108));
-            Cp_Text(x + 192, y, g_cpFont, F(char*, o, 112));
             int t = Cp_Int(F(double, o, 168));
             sprintf(buf, s_cp67b8f8, t / 60, t % 60);
-            Cp_Text(x + 280, y, g_cpFont, buf);
+            const char* fields[] = {F(char*,o,100),F(char*,o,108),F(char*,o,112),buf};
+            const int bounds[] = {KioskTableEdge(y-artTop),146,236,324,368};
+            for (int col=0; col<4; ++col) {
+                const int inset = col ? 6 : 3;
+                const int x=left+bounds[col]+inset;
+                const int available=left+bounds[col+1]-2-x;
+                layout.text(x,y-15,available,18,fields[col]);
+            }
         }
+        Cp_KioskNotices(layout,left,artTop,y-16,F(int,self,36));
         BYTE* b = F(BYTE*, ti, 20);
         for (BYTE* p = b; p != F(BYTE*, ti, 24); p += 192)
             Obj576c00_DeletingDestructor(p, 0, 0);
@@ -4078,6 +4862,18 @@ static const char* Nt_Str(int id)
     return (const char*)Table71e858_Get(id);
 }
 
+extern "C" void __cdecl Font_DrawMessageAtScale(BYTE*,int,int,int,BYTE*,const BYTE*,DWORD,int,float);
+extern "C" void __cdecl Pager_DrawScaledImage(BYTE*,int,int,BYTE*,float);
+
+static float MessageScale(BYTE* surface)
+{
+    if (!surface || F(int,surface,116) != 1 || !panel_text::EnhancedFontsEnabled()) return 1.f;
+    float sx = F(WORD,surface,0) / 1024.f;
+    float sy = F(WORD,surface,2) / 768.f;
+    float scale = sx < sy ? sx : sy;
+    return scale > 1.f ? scale : 1.f;
+}
+
 static int Nt_Width(const char* text)
 {
     return Font_TextWidth(g_ntFont, 0, text);
@@ -4100,8 +4896,328 @@ static int Nt_ViewH()
 
 extern "C" {
 
+static void Nt_DrawLines(BYTE* self,const char** lines,int n,int left)
+{
+    // the box: the image centered at the bottom, the lines below its top
+    int w = Nt_ViewW();
+    BYTE* img = F(BYTE*, self, 44);
+    BYTE* view=F(BYTE*,g_ntView,12);
+    if (n>0 && F(int,view,116)==1 && F(BYTE*,img,72)) {
+        BYTE* root=F(BYTE*,view,96);
+        const int fieldHeight=F(WORD,root ? root : view,2);
+        const auto px=[=](int size) { return MulDiv(size,fieldHeight,768); };
+        if (F(int,g_hd_wnd,1296)) left=(std::max)(left,keyPanelWidth);
+        if (F(int,g_hd_wnd,1288)) left=(std::max)(left,orderPanelWidth);
+        if (F(int,g_hd_wnd,1284)) left=(std::max)(left,RankingPixels(415));
+        BYTE* active=*(BYTE**)KING_ADDR(0x696848);
+        int right=noticeRightInset;
+        if (active==*(BYTE**)KING_ADDR(0x6cecb0)) right=px(640);
+        else if (active==*(BYTE**)KING_ADDR(0x6cecac)) right=px(225);
+        const int artWidth=F(WORD,img,20), artHeight=F(WORD,img,22);
+        const int width=(std::min)(px(artWidth),w-left-right);
+        const int height=px(50), y=Nt_ViewH()-height;
+        const int pad=px(28);
+        if (width<=2*pad || y<0) return;
+        const int x=left+(w-left-right-width)/2;
+        DWORD rect[4];
+        Window_GetRect(view,0,rect);
+        const int sourceWidth=(std::min)(artWidth,640);
+        const auto blit=[&](int source,int sourceSize,int dest,int destSize) {
+            DrawPanelArt(source,0,dest+rect[0],y+rect[1],sourceSize,artHeight,
+                               img,destSize,height,fieldHeight);
+        };
+        if (!left && !right) {
+            const int visible=(std::min)(artWidth,MulDiv(width,768,fieldHeight));
+            blit((artWidth-visible)/2,visible,x,width);
+        }
+        else {
+            const int cap=(std::min)(28,sourceWidth/4);
+            const int start=(artWidth-sourceWidth)/2;
+            blit(start,cap,x,pad);
+            blit(start+cap,sourceWidth-2*cap,x+pad,width-2*pad);
+            blit(start+sourceWidth-cap,cap,x+width-pad,pad);
+        }
+
+        std::string text[2]={lines[0] ? lines[0] : "",n==2 && lines[1] ? lines[1] : ""};
+        const int glyph=px(18), gap=px(4), available=width-2*pad;
+        const float nominal=float(glyph)/F(int,g_ntFont,20);
+        if (n==1 && Nt_Width(text[0].c_str())*nominal>available) {
+            // Balance the two lines by pixel width and keep complete words.
+            size_t split=std::string::npos;
+            int best=Nt_Width(text[0].c_str());
+            for (size_t space=text[0].find(' ');space!=std::string::npos;space=text[0].find(' ',space+1)) {
+                int longest=(std::max)(Nt_Width(text[0].substr(0,space).c_str()),Nt_Width(text[0].c_str()+space+1));
+                if (longest<best) { best=longest; split=space; }
+            }
+            if (split!=std::string::npos) {
+                text[1]=text[0].substr(split+1);
+                text[0].resize(split);
+                n=2;
+            }
+        }
+        const int longest=(std::max)(Nt_Width(text[0].c_str()),Nt_Width(text[1].c_str()));
+        if (!longest) return;
+        const float scale=(std::min)(nominal,float(available)/longest);
+        const int row=int(F(int,g_ntFont,20)*scale+.5f);
+        int baseline=y+(height-n*row-(n-1)*gap)/2+row;
+        for (int i=0;i<n;++i) {
+            int inkWidth=Nt_Width(text[i].c_str());
+            Font_DrawMessageAtScale(view,x+(width-int(inkWidth*scale+.5f))/2,baseline,
+                                    inkWidth+1,g_ntFont,(const BYTE*)text[i].c_str(),6,0,scale);
+            baseline+=row+gap;
+        }
+        return;
+    }
+    int x = (w - F(WORD, img, 20)) / 2;
+    if (F(int,g_hd_wnd,1288) && orderPanelWidth)
+        x=(std::min)(w-int(F(WORD,img,20)),(std::max)(x,orderPanelWidth));
+    int boxWidth=F(WORD,img,20);
+    if (left) {
+        if (x>=left) return;
+        boxWidth=(std::min)(boxWidth,w-left);
+        if (boxWidth<=0) return;
+        x=left;
+    }
+    int textCenter=x+boxWidth/2;
+    int y = Nt_ViewH() - F(WORD, img, 22);
+    if (left) {
+        int start=(F(WORD,img,20)-boxWidth)/2;
+        int clip[]={start,0,start+boxWidth-1,F(WORD,img,22)-1};
+        Image_DrawPart(F(BYTE*,g_ntView,12),img,clip,x,y);
+    } else Bitmap_Draw(F(BYTE*,g_ntView,12),x,y,img);
+    BYTE* surface = F(BYTE*,g_ntView,12);
+    float scale = MessageScale(surface);
+    if (scale > 1.f && n > 0) {
+        int height = F(WORD,img,22);
+        int glyphHeight = F(int,g_ntFont,20);
+        float verticalFit = float(height - 8) / (n * glyphHeight + (n-1)*2);
+        if (scale > verticalFit) scale = verticalFit;
+        for (int i=0; i<n; ++i) {
+            int width = Nt_Width(lines[i]);
+            if (width > 0 && width*scale > boxWidth-40)
+                scale = float(boxWidth-40)/width;
+        }
+        int step = int((glyphHeight+2)*scale+.5f);
+        y += (height + int(glyphHeight*scale+.5f) - (n-1)*step)/2;
+        for (int i=0; i<n; ++i) {
+            int width = Nt_Width(lines[i]);
+            Font_DrawMessageAtScale(surface,textCenter-int(width*scale+.5f)/2,y+i*step,width+1,
+                                    g_ntFont,(const BYTE*)lines[i],6,0,scale);
+        }
+    } else {
+        y += 20;
+        for (int i=0; i<n; ++i, y+=10)
+            Nt_Text(textCenter-Nt_Width(lines[i])/2,y,g_ntFont,lines[i]);
+    }
+}
+
+// F4 paints over a frozen driving frame. Recover the information strip
+// from its original art so its text survives the wider company panel.
+void __cdecl Notice_DrawPanelMessage(int left)
+{
+    if (!g_notice || F(int,g_notice,60)!=9) return;
+    const char* line=F(const char*,g_notice,48);
+    if (line) Nt_DrawLines(g_notice,&line,1,left);
+}
+
 // [FUN_56b0a0] draws the notice of kind +60 (1..10): one or two lines of text centered under its image (+44), the
 // copter results (5) or a score panel (10); kind 2 also sends message 951, kind 8 is shown once
+// The receipt body is a fixed region of mess15. Keep each charge beside the
+// first line of its reason, including when the translated reason wraps.
+static void DrawFineReceipt(int left, const char* text, float cardScale, int top)
+{
+    if (!text || !*text || !g_ntFont) return;
+    struct Entry { std::string reason, amount; };
+    std::vector<Entry> entries;
+    int amountWidth=0;
+    Entry pending;
+    for (const char* start=text; *start;) {
+        const char* end=start+strcspn(start,"\r\n");
+        std::string line(start,end);
+        // Some translations contain a newline inside the reason. The amount
+        // terminates the charge, whereas the embedded newline separates words.
+        size_t dollar=line.rfind('$');
+        if (dollar!=std::string::npos) {
+            pending.amount=line.substr(dollar);
+            line.erase(dollar);
+        }
+        if (!pending.reason.empty()) pending.reason+=' ';
+        pending.reason+=line;
+        if (!pending.amount.empty()) {
+            amountWidth=(std::max)(amountWidth,Nt_Width(pending.amount.c_str()));
+            entries.push_back(pending);
+            pending=Entry();
+        }
+        start=end+strspn(end,"\r\n");
+    }
+    if (!pending.reason.empty()) entries.push_back(pending);
+    const int bodyWidth=240, gap=8;
+    const int reasonWidth=(std::max)(1,(std::min)(190,bodyWidth-amountWidth-gap));
+    struct Row { std::string reason, amount; bool first; };
+    std::vector<Row> rows;
+    for (const Entry& entry : entries) {
+        const std::string& reason=entry.reason;
+        size_t pos=reason.find_first_not_of(" \t");
+        bool first=true;
+        do {
+            std::string line;
+            while (pos!=std::string::npos) {
+                size_t end=reason.find_first_of(" \t",pos);
+                std::string word=reason.substr(pos,end-pos);
+                std::string next=line.empty() ? word : line+" "+word;
+                if (!line.empty() && Nt_Width(next.c_str())>reasonWidth) break;
+                line.swap(next);
+                pos=reason.find_first_not_of(" \t",end);
+            }
+            rows.push_back({line,first ? entry.amount : "",first});
+            first=false;
+        } while (pos!=std::string::npos);
+    }
+    if (rows.empty()) return;
+    const int fontHeight=F(int,g_ntFont,20);
+    const int naturalHeight=int(rows.size())*fontHeight+2*(int(entries.size())-1);
+    const float scale=(std::min)(1.f,118.f/naturalHeight);
+    float y=165.f;
+    BYTE* surface=F(BYTE*,g_ntView,12);
+    for (const Row& row : rows) {
+        if (row.first && &row!=&rows.front()) y+=2*scale;
+        y+=fontHeight*scale;
+        int baseline=top+int(y*cardScale+.5f);
+        if (!row.reason.empty()) {
+            int width=Nt_Width(row.reason.c_str());
+            float fit=(std::min)(scale,float(reasonWidth)/(std::max)(1,width));
+            Font_DrawMessageAtScale(surface,left,baseline,width+1,g_ntFont,
+                                    (const BYTE*)row.reason.c_str(),6,0,fit*cardScale);
+        }
+        if (!row.amount.empty()) {
+            int width=Nt_Width(row.amount.c_str());
+            Font_DrawMessageAtScale(surface,left+int((bodyWidth-width*scale)*cardScale+.5f),baseline,
+                                    width+1,g_ntFont,(const BYTE*)row.amount.c_str(),6,0,scale*cardScale);
+        }
+    }
+}
+
+// Coordinates below are relative to the artwork in the 1024x768 driving field.
+struct CardFrame {
+    BYTE* surface;
+    int height,left,top;
+    int size(int v) const { return MulDiv(v,height,768); }
+};
+
+static CardFrame DrawNoticePlate(BYTE* image,int inset,bool centered=false)
+{
+    BYTE* view=F(BYTE*,g_ntView,12);
+    BYTE* root=F(BYTE*,view,96);
+    bool accelerated=F(int,view,116)==1 && F(BYTE*,image,36);
+    CardFrame card={view,accelerated ? int(F(WORD,root ? root : view,2)) : 768,0,0};
+    card.left=Nt_ViewW()-card.size(F(WORD,image,4));
+    card.top=card.size(inset);
+    if (centered) card.top+=(accelerated ? card.size(768-F(WORD,image,6)) : Nt_ViewH()-F(WORD,image,6))/2;
+    if (accelerated) {
+        DWORD rect[4];
+        Window_GetRect(view,0,rect);
+        Pager_DrawScaledImage(view,card.left+rect[0],card.top+rect[1],image,card.height/768.f);
+    } else {
+        CallC(FUN_5b8980,view,card.left,card.top,image,-1);
+    }
+    return card;
+}
+
+static void DrawSettlementCard(BYTE* notice,BYTE* image,int event)
+{
+    CardFrame card=DrawNoticePlate(image,50);
+    if (event==21) return; // The stolen cargo notice is entirely printed on the plate.
+    BYTE* view=card.surface;
+    int width=F(WORD,image,4);
+    int left=card.left,top=card.top;
+    float scale=card.height/768.f;
+    auto size=[&](int v){ return card.size(v); };
+    auto label=[&](int x,int baseline,const char* text) {
+        Font_DrawMessageAtScale(view,left+size(x),top+size(baseline),Nt_Width(text)+1,
+                                g_ntFont,(const BYTE*)text,6,0,scale);
+    };
+    auto centered=[&](int baseline,const char* text) {
+        label((width-Nt_Width(text))/2,baseline,text);
+    };
+    char value[36];
+    sprintf(value,s_nt677a74,F(int,notice,56));
+    const int glyphHeight=F(int,g_ntFont,20);
+    int baseline=event==9 ? 98 : event<=11 ? 107 : event==16 ? 211 : 371+glyphHeight/2;
+    // mess6..mess8 share the amount strip between artwork rows 77 and 97.
+    if (event<=8 || event==20) baseline=88+glyphHeight/2;
+    centered(baseline,value);
+    if (event==14) {
+        const char* reason=F(const char*,notice,48);
+        if (!reason) return;
+        std::vector<std::string> lines;
+        while (*reason) {
+            size_t n=strcspn(reason,"\r\n");
+            // Localized continuations may have indentation for the old
+            // left-aligned block. Center only the visible words on this row.
+            size_t begin=0,end=n;
+            while (begin<end && (reason[begin]==' ' || reason[begin]=='\t')) ++begin;
+            while (end>begin && (reason[end-1]==' ' || reason[end-1]=='\t')) --end;
+            if (end>begin) lines.emplace_back(reason+begin,end-begin);
+            reason+=n;
+            reason+=strspn(reason,"\r\n");
+        }
+        int first=106+(2-int(lines.size()))*glyphHeight/2;
+        for (const auto& line : lines) {
+            centered(first,line.c_str());
+            first+=glyphHeight;
+        }
+    } else if (event==10 || event==16) {
+        double k=g_nt696c54==0 ? g_nt64b700 : g_ntOne;
+        sprintf(value,s_nt66c8cc,Nt_Int(g_nt6f3488*k));
+        label(event==10 ? 82 : 137,event==10 ? 225 : 92,value);
+        sprintf(value,s_nt66c8cc,Nt_Int(g_nt6f348c*k));
+        label(event==10 ? 82 : 137,event==10 ? 271 : 108,value);
+    } else if (event==15) {
+        DrawFineReceipt(left+size(20),F(const char*,notice,48),scale,top);
+    }
+}
+
+static void DrawDeliveryCard(BYTE* notice,BYTE* image,int award)
+{
+    // Keep the result at its original mid-field position in the reference frame.
+    CardFrame card=DrawNoticePlate(image,20,true);
+    BYTE* font=F(BYTE*,g_ntMessages,1288);
+    auto field=[&](int left,int top,int width,int height,const char* text) {
+        int x=card.left+card.size(left), y=card.top+card.size(top);
+        int w=card.size(width), h=card.size(height);
+        // Use the same keyed glyph blit as the paper artwork.
+        if (!font) return;
+        int natural=Font_TextWidth(font,0,text);
+        if (natural<=0) return;
+        float scale=(std::min)(card.height/768.f,float(w)/natural);
+        Font_DrawMessageAtScale(card.surface,x+(w-int(natural*scale+.5f))/2,
+                                y+(h+int(F(int,font,20)*scale+.5f))/2+int(scale+.5f),natural+1,
+                                font,(const BYTE*)text,6,0,scale);
+    };
+    char buf[36];
+    auto number=[&](int x,int top,int width,int height,int value) {
+        sprintf(buf,s_nt66c8cc,value);
+        field(x,top,width,height,buf);
+    };
+    const int value=F(int,notice,56);
+    if (award>0) {
+        number(160,228,24,18,value%100);
+        field(123,252,61,19,(const char*)(g_nt6cecd8+632));
+        int time=value/100/60;
+        if (g_nt696890==2) {
+            sprintf(buf,s_nt67b998,time);
+            field(125,277,59,18,buf);
+        } else {
+            number(160,277,24,18,time);
+        }
+    } else {
+        number(208,136,27,18,value);
+        number(168,178,39,18,g_nt6f3484);
+        number(168,199,39,18,g_nt6f3480);
+        number(168,261,39,19,g_nt6f3480-g_nt6f3484);
+    }
+}
+
 void __fastcall Notice_Draw(BYTE* self, void*)
 {
     int kind = F(int, self, 60);
@@ -4159,33 +5275,8 @@ void __fastcall Notice_Draw(BYTE* self, void*)
         else
             name = a == 0 ? s_nt67b9a0 : a == 1 && on ? s_nt67b9b0 : s_nt67b9c0;
         BYTE* img = Objects_Find(name);
-        Nt_ViewW();
-        int y = (Nt_ViewH() - F(WORD, img, 6)) / 2 + 20;
-        int x = Nt_ViewW() - F(WORD, img, 4);
-        CallC(FUN_5b8980, F(BYTE*, g_ntView, 12), x, y, img, -1);
-        BYTE* font = F(BYTE*, g_ntMessages, 1288);
-        if (a > 0) {
-            sprintf(buf, s_nt66c8cc, F(int, self, 56) % 100);
-            Nt_Text(x + 165, y + 249, font, buf);
-            Nt_Text(x + 129, y + 274, F(BYTE*, g_ntMessages, 1288), (const char*)(g_nt6cecd8 + 632));
-            int t = F(int, self, 56) / 100 / 60;
-            if (g_nt696890 == 2) {
-                sprintf(buf, s_nt67b998, t);
-                Nt_Text(x + 125, y + 299, F(BYTE*, g_ntMessages, 1288), buf);
-            } else {
-                sprintf(buf, s_nt66c8cc, t);
-                Nt_Text(x + 165, y + 299, F(BYTE*, g_ntMessages, 1288), buf);
-            }
-        } else {
-            sprintf(buf, s_nt66c8cc, F(int, self, 56));
-            Nt_Text(x + 209, y + 153, font, buf);
-            sprintf(buf, s_nt66c8cc, g_nt6f3480);
-            Nt_Text(x + 172, y + 216, F(BYTE*, g_ntMessages, 1288), buf);
-            sprintf(buf, s_nt66c8cc, g_nt6f3484);
-            Nt_Text(x + 172, y + 195, F(BYTE*, g_ntMessages, 1288), buf);
-            sprintf(buf, s_nt66c8cc, g_nt6f3480 - g_nt6f3484);
-            Nt_Text(x + 172, y + 279, F(BYTE*, g_ntMessages, 1288), buf);
-        }
+        if (!img) return;
+        DrawDeliveryCard(self,img,a);
         if (F(int, self, 16) == 2)
             if (BYTE* o = Objects_Find((const char*)s_nt6731dc))
                 Sound_Restart(o, 0, 1.0f, 1.0f);
@@ -4196,43 +5287,24 @@ void __fastcall Notice_Draw(BYTE* self, void*)
         BYTE* img = Objects_Find(buf2);
         if (!img)
             break;
+        int a=F(int,self,52);
+        if ((a>=6 && a<=16) || a==20 || a==21) {
+            DrawSettlementCard(self,img,a);
+            return;
+        }
         Nt_ViewW();
         Nt_ViewH();
         int x = Nt_ViewW() - F(WORD, img, 4);
         CallC(FUN_5b8980, F(BYTE*, g_ntView, 12), x, 50, img, -1);
         sprintf(buf2, s_nt677a74, F(int, self, 56));
         int tw = Nt_Width(buf2);
-        int alt = g_nt696c54 == 0;
-        int a = F(int, self, 52);
-        int y = a < 9 || a == 20 ? 148 : a < 12 ? 157 : a == 16 ? 261 : a < 20 ? 431 : 0;
+        int y = a < 9 || a == 20 ? 148 : a < 20 ? 431 : 0;
         if (y)
             Nt_Text((F(WORD, img, 4) - tw) / 2 + x, y, g_ntFont, buf2);
-        if (a == 14) {
-            tw = Nt_Width(F(const char*, self, 48));
-            Nt_Text((F(WORD, img, 4) - tw) / 2 + x, 160, g_ntFont, F(const char*, self, 48));
-        } else if (a == 10 || a == 16) {
-            double k = alt ? g_nt64b700 : g_ntOne;
-            sprintf(buf2, s_nt66c8cc, Nt_Int(g_nt6f3488 * k));
-            Nt_Text(a == 10 ? x + 82 : x + 137, a == 10 ? 272 : 142, g_ntFont, buf2);
-            k = alt ? g_nt64b700 : g_ntOne;
-            sprintf(buf2, s_nt66c8cc, Nt_Int(g_nt6f348c * k));
-            Nt_Text(a == 10 ? x + 82 : x + 137, a == 10 ? 318 : 158, g_ntFont, buf2);
-        } else if (a == 15) {
-            Nt_Width(F(const char*, self, 48));
-            Font_DrawText(F(BYTE*, g_ntView, 12), x + 45, 227, 190, g_ntFont, (const BYTE*)(F(const char*, self, 48)), 6, 0);
-        }
         return;
     }
     }
-    // the box: the image centered at the bottom, the lines below its top
-    int w = Nt_ViewW();
-    BYTE* img = F(BYTE*, self, 44);
-    int x = (w - F(WORD, img, 20)) / 2;
-    int y = Nt_ViewH() - F(WORD, img, 22);
-    Bitmap_Draw(F(BYTE*, g_ntView, 12), x, y, img);
-    y += 20;
-    for (int i = 0; i < n; i++, y += 10)
-        Nt_Text((w - Nt_Width(lines[i])) / 2, y, g_ntFont, lines[i]);
+    Nt_DrawLines(self,lines,n,0);
     if (F(int, self, 60) == 8)
         F(int, self, 60) = 0;
 }
@@ -6707,8 +7779,9 @@ int __cdecl Game_PlayerMessage(int* m)
             return 1;
         if (f)
         {
-            double out;
-            Ai_LoadPresent((BYTE*)(Gm_Me()), (BYTE*)best, (int*)&out);
+            int orderId;
+            if (Ai_LoadPresent((BYTE*)Gm_Me(), (BYTE*)best, &orderId) < 0)
+                return 1;
             Copter_ApplyCargo();
             Game_568f90();
         }
@@ -6745,23 +7818,25 @@ int __cdecl Game_PlayerMessage(int* m)
         void* next = it;
         if (gm_6f33f4 && Gm_HasRoom(car))
         {
-            double out;
-            Ai_LoadPresent((BYTE*)(Gm_Me()), (BYTE*)it, (int*)&out);
-            Copter_ApplyCargo();
-            Gm_Sound("orderSound");
-            Game_568f90();
             gm_6f33f4 = 0;
-            BYTE* rec = (BYTE*)Resources_Get((BYTE**)(gm_696ca0 + 704), 0, *F(int*, it, 8));
-            Ai_PickPresentLater(Gm_Me(), (int)it);
-            if (!rec)
-                Sys_Fatal("Incorrect vrPresentId", 0);
-            if (BYTE* o = F(BYTE*, rec, 28))
+            int orderId;
+            if (Ai_LoadPresent((BYTE*)Gm_Me(), (BYTE*)it, &orderId) == 0)
             {
-                CallVirt(o, 28, 0);
-                Resources_AddRecord(gm_696ca0 + 704, 0, 0, rec, 0);
-                Resources_Delete(gm_696ca0 + 704, 0, F(int, rec, 4));
+                Copter_ApplyCargo();
+                Gm_Sound("orderSound");
+                Game_568f90();
+                BYTE* rec = (BYTE*)Resources_Get((BYTE**)(gm_696ca0 + 704), 0, *F(int*, it, 8));
+                Ai_PickPresentLater(Gm_Me(), (int)it);
+                if (!rec)
+                    Sys_Fatal("Incorrect vrPresentId", 0);
+                if (BYTE* o = F(BYTE*, rec, 28))
+                {
+                    CallVirt(o, 28, 0);
+                    Resources_AddRecord(gm_696ca0 + 704, 0, 0, rec, 0);
+                    Resources_Delete(gm_696ca0 + 704, 0, F(int, rec, 4));
+                }
+                next = gm_68cf6c;
             }
-            next = gm_68cf6c;
         }
         else
         {
@@ -7015,9 +8090,19 @@ KING_VAR(double, g_hd64fdf8, 64fdf8)
 
 static BYTE* g_hdSurf;
 
-static void Hd_Draw(int x, int y, BYTE* font, const char* s)
+static void Hd_Draw(int x, int y, BYTE* font, const char* text)
 {
-    Text_Draw((int)g_hdSurf, x, y, font, s, 0, 0);
+    const int height = F(WORD,g_hdSurf,2);
+    if ((height==600 || height>768) && F(int,g_hdSurf,116)==1) {
+        const int layoutHeight=panel_text::DashboardLayoutHeight(height);
+        if (layoutHeight!=height) {
+            // Share the spare room above and below the two instrument rows.
+            if (y==23) y=21;
+            else if (y==43) y=44;
+        }
+        Font_DrawMessageAtScale(g_hdSurf,MulDiv(x,height,768),MulDiv(y,layoutHeight,768),
+                                Font_TextWidth(font,0,text)+1,font,(const BYTE*)text,0,0,height/768.f);
+    } else Text_Draw((int)g_hdSurf,x,y,font,text,0,0);
 }
 
 static const char* Hd_T(int n)
@@ -7049,14 +8134,17 @@ void __fastcall Dash_Draw(BYTE* d, void*)
     CallVirt(F(BYTE*, d, 40), 20);
     int W = CallVirt<int>(scr, 20);
     int bx = 170, by = 50, x0 = -10, bgx = -479;
-    if (W > 1204)
+    g_hdSurf = F(BYTE*,scr,12);
+    const int height = F(WORD,g_hdSurf,2);
+    const bool scaled = (height==600 || height>768) && F(int,g_hdSurf,116)==1;
+    if (W > 1204 && !scaled)
     {
         bx = 1161;
         by = 11;
         bgx = 0;
         x0 = 469;
     }
-    else if (W > 800)
+    else if (W > 800 || scaled)
     {
         bx = 682;
         by = 11;
@@ -7069,7 +8157,6 @@ void __fastcall Dash_Draw(BYTE* d, void*)
         x0 = 70;
         bgx = -399;
     }
-    g_hdSurf = F(BYTE*, scr, 12);
     int frame = ++F(int, d, 1276);
     BYTE* r = g_hd696ca0;
     double t = F(double, r, 2968) / (F(int, r, 2992) + 1);
@@ -7083,14 +8170,19 @@ void __fastcall Dash_Draw(BYTE* d, void*)
     bool skip = false;
     if (rem == 0)
         g_hdBlink ^= 1;
-    else if (rem != 1 && frame >= 10)
+    // The driving view and frozen backgrounds still cover part of the enlarged strip.
+    // Repaint that strip every frame while keeping the cached instrument update cadence.
+    else if (!scaled && rem != 1 && frame >= 10)
         skip = true;
     BYTE* f1 = 0;
     BYTE* f2 = 0;
     if (!skip)
     {
         g_hdBeep = 0;
-        Bitmap_Draw(g_hdSurf, bgx, 0, F(BYTE*, d, 1256));
+        BYTE* instruments=F(BYTE*,d,1256);
+        if (scaled && instruments && F(BYTE*,instruments,72))
+            DrawPanelArt(-bgx,0,0,0,1024,50,instruments,W,panel_text::DashboardHeight(height),height);
+        else Bitmap_Draw(g_hdSurf,bgx,0,instruments);
         BYTE* car = F(BYTE*, g_hd6d2078, 616);
         if (!car)
             return;
@@ -7260,19 +8352,32 @@ void __fastcall Dash_Draw(BYTE* d, void*)
     if (g_hdBeep)
         Sound_Play(F(BYTE*, d, 1284), 0, 0.6f, 0.6f, 0);
     Hd_Draw(20, 20, f1, " ");
+    float scale = scaled ? height/768.f : 1.f;
+    BYTE* housing = F(BYTE*,d,1264);
+    if (scaled) {
+        bx=MulDiv(bx,height,768);
+        by=MulDiv(by,height,768)+(panel_text::DashboardHeight(height)-MulDiv(50,height,768))/2;
+    }
+    auto image = [&](int x,int y,BYTE* sprite) {
+        if (scale==1.f) CallC(Hd_Image,g_hdSurf,bx+x,by+y,sprite,-1);
+        else Pager_DrawScaledImage(g_hdSurf,bx+int(x*scale+.5f),by+int(y*scale+.5f),sprite,scale);
+    };
+    auto message = [&](const BYTE* text) {
+        Font_DrawMessageAtScale(g_hdSurf,bx+int(34*scale+.5f),by+int(22*scale+.5f),247,f1,text,0,0,scale);
+    };
     int sc = F(int, d, 1196);
     if (sc == 1)
     {
         if (!F(int, d, 1216))
             return;
-        CallC(Hd_Image, g_hdSurf, bx, by, F(BYTE*, d, 1264), -1);
-        Font_DrawText(g_hdSurf, bx + 34, by + 23, 247, f1, d + 556, 0, 0);
+        image(0,0,housing);
+        message(d+556);
         return;
     }
-    CallC(Hd_Image, g_hdSurf, bx, by, F(BYTE*, d, 1264), -1);
+    image(0,0,housing);
     sc = F(int, d, 1196);
     if (sc > 1 && sc < 20 && ((sc / 2) & 1))
-        CallC(Hd_Image, g_hdSurf, bx + 5, by + 6, F(BYTE*, d, 1260), -1);
+        image(5,6,F(BYTE*,d,1260));
     sc = F(int, d, 1196);
     if (sc == 1)
         return;
@@ -7292,9 +8397,13 @@ void __fastcall Dash_Draw(BYTE* d, void*)
     line[i] = 0;
     int w = Hd_W(f1, line);
     int off = 0;
-    if (w > 247)
-        off = (w - 247) / F(int, f1, 24) + 1;
-    Hd_Draw(bx + 34, by + 23, f1, line + off);
+    // DrawText reserves the rightmost pixel. Drop whole glyphs using their
+    // actual advances so a narrow letter cannot hide the end of the message.
+    while (line[off] && w >= 247) {
+        char glyph[2] = {line[off++], 0};
+        w -= Hd_W(f1, glyph);
+    }
+    message((const BYTE*)line+off);
 }
 
 } // extern "C"
@@ -7849,11 +8958,13 @@ void __cdecl Hud_Frame()
     }
     if (g_hfNotice6f3430 && (F(BYTE, app, 16) & 2))
     {
+        if (!F(int,g_hfNotice6f3430,60)) Messages_TryRestoredPlace();
         Hf_NoticeDraw(g_hfNotice6f3430, 0);
         app = g_hfApp696ca0;
     }
     if (F(int, g_hf6cec6c, 1300) == 1 && F(int, app, 2992) == 3)
         Hf_SaveState(g_hf6cec90 + 384);
+    noticeRightInset=0;
     if (!g_hfHint6f3494)
         return;
     if (!(Hf_Now() - g_hfHintTime6968c8 > g_hf64b860))
@@ -7878,6 +8989,30 @@ void __cdecl Hud_Frame()
         text = Hf_Text(170);
     if (!text || !*text)
         text = &g_hfEmpty67ba20;
+    BYTE* target = F(BYTE*,parent,12);
+    int viewHeight=F(WORD,target,2), viewWidth=F(WORD,target,0);
+    if (g_hfDash6f3438 && F(int,target,116)==1 && panel_text::InstrumentLayoutHeight(viewHeight)!=viewHeight) {
+        BYTE* face=F(BYTE*,g_hfDash6f3438,1288);
+        const float scale=viewHeight/768.f;
+        int width=Hf_TextWidth(face,0,text), ink=MulDiv(width,viewHeight,768);
+        int cap=MulDiv(F(WORD,g_hfLeft6f2ed0,4),viewHeight,768);
+        int right=MulDiv(F(WORD,g_hfRight6f2ed8,4),viewHeight,768);
+        int tile=MulDiv(F(WORD,g_hfMid6f2ed4,4),viewHeight,768);
+        int rows=MulDiv(F(WORD,g_hfLeft6f2ed0,6),viewHeight,768);
+        if (tile>0 && rows>0 && ink+cap+right+tile<=viewWidth) {
+            int count=ink/tile+1;
+            int x=(std::max)(cap,(std::min)(g_hfX696880,viewWidth-right-count*tile));
+            int y=g_hfY696884-rows-4;
+            if (y<0) y=(std::min)(viewHeight-rows,g_hfY696884+8);
+            Pager_DrawScaledImage(target,x-cap,y,g_hfLeft6f2ed0,scale);
+            for (int i=0;i<count;++i) Pager_DrawScaledImage(target,x+i*tile,y,g_hfMid6f2ed4,scale);
+            Pager_DrawScaledImage(target,x+count*tile,y,g_hfRight6f2ed8,scale);
+            int line=MulDiv(F(int,face,20),viewHeight,768);
+            Font_DrawMessageAtScale(target,x+(count*tile-ink)/2,y+(rows+line)/2,width+1,face,(const BYTE*)text,0,0,scale);
+            g_hfShown6f3490=1;
+            return;
+        }
+    }
     int w = Hf_TextWidth(g_hfFont696860, 0, text);
     int cw = F(WORD, g_hfMid6f2ed4, 4);
     int n = w / cw + 1;

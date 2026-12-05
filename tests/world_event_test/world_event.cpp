@@ -4,6 +4,8 @@
 #include <float.h>
 #include <initializer_list>
 #include <utility>
+#include <algorithm>
+#include <vector>
 
 struct Value {
     BYTE* object;
@@ -52,11 +54,24 @@ static FILE* report;
 static void require(bool condition, const char* check) {
     if (!condition) {
         fprintf(report, "FAIL %s\n", check);
+        fflush(report);
         ExitProcess(3);
     }
 }
 static unsigned eventCounts[256];
-static int event(BYTE*, int kind, int) {
+static BYTE* receiptPlayer;
+static int receiptCount, expectedStreak;
+static int event(BYTE* player, int kind, int payload) {
+    if (receiptPlayer && player == receiptPlayer && kind == 11 && payload) {
+        BYTE* record = reinterpret_cast<BYTE*>(payload);
+        int flags = expectedStreak == 0 ? 0 : expectedStreak == 1 ? 1 : 3;
+        int licences = expectedStreak == 3 ? 2 : expectedStreak;
+        require(field<int>(record, 0) == flags && field<int>(record, 4) == expectedStreak &&
+                field<int>(record, 8) == licences, "delivery award fields");
+        fprintf(report, "award flags=%d streak=%d licences=%d integrity=%.3f fee=%.2f deduction=%.2f\n",
+                flags, expectedStreak, licences, field<double>(record, 40), field<double>(record, 48), field<double>(record, 56));
+        ++receiptCount;
+    }
     if (static_cast<unsigned>(kind) < 256)
         ++eventCounts[kind];
     switch (kind) {
@@ -74,6 +89,7 @@ static int event(BYTE*, int kind, int) {
 static void present(int, int) {}
 static BYTE windowState[4096], view[18000];
 
+extern "C" void Ai_AddCompetitor();
 static void checkRingFinish(BYTE* human) {
     // Supply the roster. Grid selection and placement have separate paired tests.
     BYTE* head = field<BYTE*>(global(0x68b990), 0);
@@ -94,6 +110,13 @@ static void checkRingFinish(BYTE* human) {
     require(count == 4, "campaign grid");
     BYTE* racers[4];
     memcpy(racers, grid, count * sizeof(*grid));
+    if (receiptPlayer || strstr(GetCommandLineA(), "--finish-gradual-pass")) {
+        ROUTINE(Ai_AddCompetitor, 0x4262a0)();
+        require(field<BYTE**>(global(0x68a984), 0) - field<BYTE**>(global(0x68a980), 0) == count &&
+                !memcmp(field<BYTE**>(global(0x68a980), 0), racers, sizeof racers) &&
+                field<BYTE**>(global(0x68cf64), 0) - field<BYTE**>(global(0x68cf60), 0) == count &&
+                !memcmp(field<BYTE**>(global(0x68cf60), 0), racers, sizeof racers), "Ring field and grid keep four original identities");
+    }
     fprintf(report, "prepared four marked opponents\n");
     ROUTINE(Ai_FinishPlayer, 0x426b00)((int)human);
     require(field<int>(human, 100) != 5 && phase == 1, "human finished with opponents remaining");
@@ -203,6 +226,7 @@ static void checkMark(BYTE* site, BYTE* human) {
 #include "fuel_freight.h"
 #include "fleet_review.h"
 #include "driver_return.h"
+#include "saved_world.h"
 #include "allocator_lock.h"
 #include "vector_copy_failure.h"
 #include "vector_scale.h"
@@ -338,8 +362,12 @@ extern "C" void __cdecl WorldEvent() {
     report = fopen("event-result.txt", "w");
     if (!report)
         ExitProcess(2);
-    setvbuf(report, nullptr, _IONBF, 0);
     const char* command = GetCommandLineA();
+    const bool loadedHire = strstr(command, " --hire-loaded-pass") != nullptr;
+    const bool hireDispatch = loadedHire || strstr(command, " --hire-dispatch-pass") != nullptr;
+    const bool rivalReplay = strstr(command, " --rival-replay-") != nullptr;
+    const bool savedWorld = rivalReplay || hireDispatch || strstr(command, " --saved-world-pass") != nullptr;
+    if (!savedWorld) setvbuf(report, nullptr, _IONBF, 0);
     if (strstr(command, " --coordinate-bounds-pass") || strstr(command, " --message-return-pass") ||
         strstr(command, " --elapsed-time-pass") || strstr(command, " --scalar-comparisons-pass") ||
         strstr(command, " --diagnostic-numbers-pass") || strstr(command, " --vehicle-state-pass") ||
@@ -402,14 +430,35 @@ extern "C" void __cdecl WorldEvent() {
         ExitProcess(0);
     }
     require(ROUTINE(VehCache_Load, 0x508000)() && ROUTINE(VehTech_Load, 0x50a5a0)(), "vehicle inputs");
-    ROUTINE(Ai_Initialize, 0x435730)("ENV", event, present);
+    ROUTINE(Ai_Initialize, 0x435730)("ENV", savedWorld ? saved_world::playerEvent : event,
+                                    savedWorld ? saved_world::presentEvent : present);
     field<BYTE*>(global(0x6cec6c), 0) = windowState;
     field<BYTE*>(windowState, 1356) = view;
     field<BYTE*>(global(0x696ca0), 0) = view;
+    if (strstr(command, " --twilight-lamps-pass")) {
+        saved_world::checkTwilightLamps();
+        fprintf(report, "PASS\n");
+        fclose(report);
+        ExitProcess(0);
+    }
     BYTE settings[32] = {};
     field<double>(settings, 0) = .5;
     field<const char*>(settings, 12) = "Audit";
     field<int>(settings, 16) = 1;
+#ifndef STOCK_WORLD
+    if (strstr(command," --freight-reload-")) {
+        fleet_review::reloadAdmission(settings,strstr(command,"-expired")!=nullptr);
+        fprintf(report,"PASS\n");
+        fclose(report);
+        ExitProcess(0);
+    }
+#endif
+    if (savedWorld) {
+        saved_world::run(settings, hireDispatch, loadedHire, rivalReplay);
+        fprintf(report, "PASS\n");
+        fclose(report);
+        ExitProcess(0);
+    }
     if (strstr(GetCommandLineA(), " --respawn-pass")) {
         driver_return::check(settings);
         fprintf(report, "PASS\n");
@@ -509,16 +558,37 @@ extern "C" void __cdecl WorldEvent() {
         if (field<int>(p, 92) == 1)
             human = p;
     require(human != nullptr, "human player");
+    if (strstr(GetCommandLineA(), " --receipt-")) {
+        receiptPlayer = human;
+        bool ring = strstr(GetCommandLineA(), "--receipt-ring") != nullptr;
+        expectedStreak = strstr(GetCommandLineA(), "--receipt-repeat") ? 3 :
+                         ring || strstr(GetCommandLineA(), "--receipt-first") ? 1 : 0;
+        human[800] = 1; // The headless player receives the normal media event.
+        field<int>(human, 536) = 0;
+        if (ring) {
+            double cash = field<double>(human, 136);
+            checkRingFinish(human);
+            require(field<double>(human, 136) == cash + 5000., "Ring winner payout");
+        }
+        else fuel_freight::check(human, false, false);
+        require(receiptCount == 1, "one player delivery event");
+        fprintf(report, "PASS\n");
+        fclose(report);
+        ExitProcess(0);
+    }
     const char* fleetPass = strstr(GetCommandLineA(), " --fleet-");
     if (fleetPass) {
         if (strstr(fleetPass, "-hire-pass"))
             fleet_review::hiring(human);
-        else if (strstr(fleetPass, "-deadline-pass"))
+        else if (strstr(fleetPass, " --fleet-deadline-pass"))
             fleet_review::checkOrderDeadline(human);
         else if (strstr(fleetPass, "-vehicle-settings-pass"))
             fleet_review::checkVehicleSettingsRounding();
-        else if (strstr(fleetPass, "-salary-pass"))
-            fleet_review::salary(human);
+        else if (strstr(fleetPass, "-rival-models"))
+            fleet_review::rivalModels();
+        else if (strstr(fleetPass, "-salary"))
+            fleet_review::salary(human, strstr(fleetPass, "-light") != nullptr, strstr(fleetPass, "-return") != nullptr,
+                                strstr(fleetPass, "-grid") != nullptr, strstr(fleetPass, "-warehouse") != nullptr);
         else
             fleet_review::cargo(human, strstr(fleetPass, "-main") != nullptr, strstr(fleetPass, "-merge") != nullptr,
                                 strstr(fleetPass, "-mixed") != nullptr, strstr(fleetPass, "-depots") != nullptr);
@@ -536,7 +606,10 @@ extern "C" void __cdecl WorldEvent() {
         fclose(report);
         ExitProcess(0);
     }
-    if (strstr(GetCommandLineA(), " --finish-pass")) {
+    if (strstr(GetCommandLineA(), " --finish-pass") || strstr(GetCommandLineA(), " --finish-gradual-pass")) {
+#ifndef STOCK_WORLD
+        gradualFreightRivals = strstr(GetCommandLineA(), " --finish-gradual-pass") != nullptr;
+#endif
         checkRingFinish(human);
         fprintf(report, "PASS\n");
         fclose(report);

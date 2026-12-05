@@ -2863,6 +2863,9 @@ int __fastcall Road_NearestOn(BYTE* s, void*, const DVec3* p, double* best, doub
         v = w;
         a = b;
     }
+    // A miss leaves the winning parameter from the previous road object intact.
+    if (!found)
+        return 0;
     int idx = *idxOut;
     if (idx == i0)
     {

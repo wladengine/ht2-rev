@@ -3,6 +3,7 @@
 // record lists of a body, flags, the ListItem lists, and a free list.
 
 #include "vecmath.h"
+#include <stdio.h>
 #include "x87.h"
 
 #define F(type, p, off) (*(type*)((BYTE*)(p) + (off)))
@@ -843,29 +844,6 @@ extern "C" void __fastcall Body_SetContactMode(BYTE* s, void*, int mode)
 }
 
 extern "C" void FUN_5917f0(); KING_ALIAS("_FUN_5917f0", "_Body_PointContact")    // a contact of a point with the body (point, -, contact, -)
-extern "C" Vec3* __cdecl Line_Project(Vec3* out, const Vec3* p, const Vec3* n, const Vec3* a, const Vec3* b);
-
-// [FUN_591b50] a contact of the segment a-b: at a when b goes into the plane, or at b projected onto the plane
-extern "C" int __cdecl Body_SegmentContact(const Vec3* a, const Vec3* b, int c, BYTE* contact, int e)
-{
-    int r = CallC<int>(FUN_5917f0, a, c, contact, e);
-    if (r) {
-        F(Vec3, contact, 52) = *a;
-        double dx = (double)b->x - a->x, dy = (double)b->y - a->y, dz = (double)b->z - a->z;
-        double dot = ((double)F(float, contact, 72) * dz + (double)F(float, contact, 68) * dy) + (double)F(float, contact, 64) * dx;
-        if (!(dot >= 0.0f))
-            return r;
-        return 0;
-    }
-    r = CallC<int>(FUN_5917f0, b, c, contact, e);
-    if (!r)
-        return 0;
-    Vec3 t;
-    Line_Project(&t, (Vec3*)(contact + 52), (Vec3*)(contact + 64), a, b);
-    F(Vec3, contact, 52) = t;
-    return r;
-}
-
 extern "C" BYTE* __cdecl Moving_Of(BYTE* o);
 extern "C" void FUN_57c9e0(); KING_ALIAS("_FUN_57c9e0", "_Moving_Of")
 
@@ -1609,6 +1587,8 @@ extern "C" {
 // contacts the distance-weighted mean of the contacts facing the same way) and normal (+64), +100, +116 and
 // for a contact without an object its 48-byte frame (+4); the result flags: the surface's bits 1/2 (as
 // 0x4000000/0x2000000, unless b+3588), 0x8000000 without an object, 3 ground, 8 neighbours, 4 others; 0 for none
+extern "C" FILE* PlaytestTrace();
+extern "C" void CaptureContact(const char*, BYTE*, BYTE*, int);
 int __cdecl Body_NearestContact(BYTE* b, BYTE* m, float* scale, float* value, BYTE* out, int a6)
 {
     BYTE t[6404];
@@ -1658,6 +1638,16 @@ int __cdecl Body_NearestContact(BYTE* b, BYTE* m, float* scale, float* value, BY
     }
     F(int, out, 100) = F(int, t, 1792 + best * 4);
     F(int, out, 116) = F(int, t, 1536 + best * 4);
+    const float* hit = (const float*)(out + 52);
+    if (!(hit[0] >= -10000 && hit[0] <= 10000 && hit[1] >= -10000 && hit[1] <= 10000)) {
+        CaptureContact("nearest", b, out, nb);
+        if (FILE* f = PlaytestTrace()) {
+            fprintf(f,"candidates,total=%d,ground=%d,neighbours=%d,other=%d,best=%d,weightSum=%.9g\n", n,ground,nb,other,best,wsum);
+            for (int i=0;i<n;i++)
+                fprintf(f,"candidate,%d,%x,%d,%.9g,%.9g %.9g %.9g\n",i,F(int,t,1536+i*4),flag[i],dist[i],pts[i].x,pts[i].y,pts[i].z);
+            fflush(f);
+        }
+    }
     if (flag[best] == -1)
         memcpy(out + 4, t + 3332 + best * 48, 48);
     *value = bestValue;
@@ -3304,10 +3294,9 @@ extern "C" float* __cdecl Vec3_RejectFrom(float* out, float* a, float* b, float*
 
 extern "C" {
 
-// [FUN_5917f0..$L_59199f] point p (world) against body b's planes (records of normal +0, point +16) within depth
-// r: 0 when it is outside one by more than r; else the deepest plane: the contact (+52 the point on the plane, +64
-// the normal, both back in the world, +4 b's frame, +116 b) filled; 1
-int __cdecl Body_PointContact(const float* p, BYTE* b, BYTE* contact, float r)
+// Point queries select the nearest plane at p. An outside-to-inside sweep
+// uses the same inflated hull and returns the entry face and its world normal.
+static int PointOrEntryContact(const float* p, BYTE* b, BYTE* contact, float r, const Vec3* start)
 {
     Record28 rec;
     TwoVec_Construct((BYTE*)&rec, 0);
@@ -3317,7 +3306,15 @@ int __cdecl Body_PointContact(const float* p, BYTE* b, BYTE* contact, float r)
     q[0] = (float)((double)M[0] * p[0] + (double)M[6] * p[2] + (double)M[3] * p[1] + M[9]);
     q[1] = (float)((double)M[1] * p[0] + (double)M[7] * p[2] + (double)M[4] * p[1] + M[10]);
     q[2] = (float)((double)M[2] * p[0] + (double)M[8] * p[2] + (double)M[5] * p[1] + M[11]);
-    float best_pt[3] = {0, 0, 0};
+    float localStart[3];
+    if (start) {
+        for (int axis = 0; axis < 3; ++axis)
+            localStart[axis] = (float)((double)M[axis] * start->x + (double)M[6+axis] * start->z
+                                    + (double)M[3+axis] * start->y + M[9+axis]);
+    }
+    // With the end inside every half-space, entry is the last crossed boundary.
+    double entry = -1;
+    float best_pt[3] = {};
     float best = -F(float, b, 3280);
     int idx = 0;
     const float* n = (const float*)rec.m;
@@ -3330,40 +3327,67 @@ int __cdecl Body_PointContact(const float* p, BYTE* b, BYTE* contact, float r)
             double d = ((double)q[2] - n[6]) * n[2] + ((double)q[1] - n[5]) * n[1] + ((double)q[0] - n[4]) * n[0];
             if (d > r)
                 outside = true;
+            else if (start) {
+                double from = ((double)localStart[2] - n[6]) * n[2] + ((double)localStart[1] - n[5]) * n[1]
+                            + ((double)localStart[0] - n[4]) * n[0];
+                if (from > r) {
+                    double fraction = (from - r) / (from - d);
+                    if (fraction > entry) {
+                        entry = fraction;
+                        idx = k - 1;
+                    }
+                }
+            }
             else if (best < d)
             {
                 idx = k - 1;
                 best = (float)d;
-                memcpy(best_pt, q, 12);
+                memcpy(best_pt, q, sizeof q);
             }
             k = Body_NextWorldPlane(b, 0, &rec);
         } while (k);
         if (outside)
             return 0;
     }
+    if (start && !(entry >= 0 && entry <= 1))
+        return 0;
     if (!Body_GetWorldPlaneByIndex(b, 0, &rec, idx))
         World_Fatal("checkPMBintersection:: mb->get_col_plane(num) == 0");
-    float ty = (float)((double)n[1] * r), tz = (float)((double)n[2] * r);
-    float S[3];
-    S[0] = (float)((double)n[0] * r + n[4]);
-    S[1] = (float)((double)ty + n[5]);
-    S[2] = (float)((double)tz + n[6]);
-    float nn[3] = {n[0], n[1], n[2]};
-    float t[3];
-    const float* o = Vec3_RejectFrom(t, S, nn, best_pt);
-    float* c52 = &F(float, contact, 52);
-    float* c64 = &F(float, contact, 64);
-    memcpy(c52, o, 12);
-    memcpy(c64, nn, 12);
     float W[12];
     SceneObj_Matrix1(b, 0, (Matrix*)W);
-    Vec3 w;
-    Vec3_SetThis(&w, 0, (float)((double)W[0] * c52[0] + (double)W[6] * c52[2] + (double)W[3] * c52[1] + W[9]),
-                 (float)((double)W[1] * c52[0] + (double)W[7] * c52[2] + (double)W[4] * c52[1] + W[10]),
-                 (float)((double)W[2] * c52[0] + (double)W[8] * c52[2] + (double)W[5] * c52[1] + W[11]));
-    F(Vec3, contact, 52) = w;
+    float nn[3] = {n[0], n[1], n[2]};
+    float* c52 = &F(float, contact, 52);
+    float* c64 = &F(float, contact, 64);
+    if (start) {
+        c52[0] = (float)(start->x + entry * ((double)p[0] - start->x));
+        c52[1] = (float)(start->y + entry * ((double)p[1] - start->y));
+        c52[2] = (float)(start->z + entry * ((double)p[2] - start->z));
+    } else {
+        float ty = (float)((double)n[1] * r), tz = (float)((double)n[2] * r);
+        float S[3];
+        S[0] = (float)((double)n[0] * r + n[4]);
+        S[1] = (float)((double)ty + n[5]);
+        S[2] = (float)((double)tz + n[6]);
+        float t[3];
+        const float* o = Vec3_RejectFrom(t, S, nn, best_pt);
+        memcpy(c52, o, 12);
+        Vec3 w;
+        Vec3_SetThis(&w, 0, (float)((double)W[0] * c52[0] + (double)W[6] * c52[2] + (double)W[3] * c52[1] + W[9]),
+                     (float)((double)W[1] * c52[0] + (double)W[7] * c52[2] + (double)W[4] * c52[1] + W[10]),
+                     (float)((double)W[2] * c52[0] + (double)W[8] * c52[2] + (double)W[5] * c52[1] + W[11]));
+        F(Vec3, contact, 52) = w;
+    }
     Vec3 rot;
-    memcpy(c64, CallC<const float*>(Pc_RotBy, &rot, c64, W), 12);
+    memcpy(c64, CallC<const float*>(Pc_RotBy, &rot, nn, W), 12);
+    if (start && !(c52[0] >= -10000 && c52[0] <= 10000 && c52[1] >= -10000 && c52[1] <= 10000)) {
+        if (FILE* trace = PlaytestTrace()) {
+            fprintf(trace, "segment,%lu,target=%p,start=%.9g %.9g %.9g,end=%.9g %.9g %.9g,"
+                           "face=%d,fraction=%.12g,normal=%.9g %.9g %.9g,hit=%.9g %.9g %.9g\n",
+                    GetTickCount(), b, start->x, start->y, start->z, p[0], p[1], p[2],
+                    idx, entry, c64[0], c64[1], c64[2], c52[0], c52[1], c52[2]);
+            fflush(trace);
+        }
+    }
     F(BYTE*, contact, 116) = b;
     F(int, contact, 100) = 0;
     F(int, contact, 108) = 0;
@@ -3371,7 +3395,29 @@ int __cdecl Body_PointContact(const float* p, BYTE* b, BYTE* contact, float r)
     return 1;
 }
 
+int __cdecl Body_PointContact(const float* p, BYTE* b, BYTE* contact, float r)
+{
+    return PointOrEntryContact(p, b, contact, r, 0);
+}
+
 } // extern "C"
+
+// [FUN_591b50] Preserve the initial-overlap rule; otherwise select the first entry on the sweep.
+extern "C" int __cdecl Body_SegmentContact(const Vec3* a, const Vec3* b, int c, BYTE* contact, int e)
+{
+    int r = CallC<int>(FUN_5917f0, a, c, contact, e);
+    if (r) {
+        F(Vec3, contact, 52) = *a;
+        double dx = (double)b->x - a->x, dy = (double)b->y - a->y, dz = (double)b->z - a->z;
+        double dot = ((double)F(float, contact, 72) * dz + (double)F(float, contact, 68) * dy) + (double)F(float, contact, 64) * dx;
+        if (!(dot >= 0.0f))
+            return r;
+        return 0;
+    }
+    float radius;
+    memcpy(&radius, &e, sizeof radius);
+    return PointOrEntryContact(&b->x, (BYTE*)c, contact, radius, a);
+}
 
 // === a moving box's points against another body (FUN_58a020 with its tail $L_58a9fe)
 
@@ -3494,7 +3540,10 @@ int __cdecl Box_PointContacts(BYTE* b, const Matrix* m, BYTE* c, BYTE* o, int si
             }
             else if (F(int, o, 392) == 2 && Body_SegmentContact((const Vec3*)p, (const Vec3*)q, (int)o, node,
                                                                   0x3C23D70A))
+            {
+                CaptureContact("segment-body", b, node, sign);
                 flag = 1;
+            }
         }
         int n = F(int, c, 2816);
         F(int, c, 2820 + 4 * n) = (flag & 1) * sign;

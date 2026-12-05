@@ -13,6 +13,7 @@ extern "C" const char* __cdecl Dd_ErrorText(DWORD hr, const char* where);
 extern "C" void FUN_5d4c10(); KING_ALIAS("_FUN_5d4c10", "_Dd_ErrorText")    // DirectDraw error text (hr, where)
 extern "C" void __cdecl Sys_Log(const char* text, int value);
 extern "C" void FUN_5d79d0(); KING_ALIAS("_FUN_5d79d0", "_Dd_CopySprite")
+extern "C" void __cdecl ReleasePanelArt();
 extern "C" void __cdecl Dd_Release();
 extern "C" void FUN_5d8260(); KING_ALIAS("_FUN_5d8260", "_Dd_Release")
 extern "C" int __cdecl Dd_CreateDevices(DWORD flags);
@@ -194,6 +195,7 @@ extern "C" {
 // display
 void __cdecl Dd_Release()
 {
+    ReleasePanelArt();
     if (!g_d3d)
         return;
     if (g_device) {
@@ -1198,7 +1200,7 @@ extern "C" {
 // [FUN_5d79d0] copies the w x h block at (sx, sy) of surface src to (dx, dy) of the back surface (7208fc), keyed by
 // the source colour (a fast blit for video memory, a SRCCOPY blit else), unlocking it first (7208a8 its locked
 // bits) and locking it again after (unless windowed, 7208f0, or 7208b8)
-void __cdecl Dd_CopySprite(int sx, int sy, int dx, int dy, int w, int h, BYTE* src)
+void __cdecl Dd_CopySizedSprite(int sx, int sy, int dx, int dy, int w, int h, BYTE* src, int dw, int dh)
 {
     if (g_waitVsync) {
         if (!Com(g_directDraw, 128, 0))
@@ -1210,12 +1212,12 @@ void __cdecl Dd_CopySprite(int sx, int sy, int dx, int dy, int w, int h, BYTE* s
     Com(src, 56, caps);
     RECT r = {sx, sy, sx + w, sy + h};
     int hr;
-    if (caps[0] & 0x10000000)
+    if (dw == w && dh == h && (caps[0] & 0x10000000))
         hr = Com(g_directDraw, 28, dx, dy, src, &r, 16);
     else {
         DWORD fx[25];
         memset(fx, 0, sizeof fx);
-        RECT d = {dx, dy, dx + w, dy + h};
+        RECT d = {dx, dy, dx + dw, dy + dh};
         fx[0] = 100;
         fx[2] = 0xCC0020;
         hr = Com(g_directDraw, 20, &d, src, &r, 0x1020000, fx);
@@ -1230,6 +1232,11 @@ void __cdecl Dd_CopySprite(int sx, int sy, int dx, int dy, int w, int h, BYTE* s
     sd[1] = 8387054;
     if (!Com(g_directDraw, 100, (void*)0, sd, 1, 0))
         g_waitVsync = (int)sd[9];
+}
+
+void __cdecl Dd_CopySprite(int sx, int sy, int dx, int dy, int w, int h, BYTE* src)
+{
+    Dd_CopySizedSprite(sx,sy,dx,dy,w,h,src,w,h);
 }
 
 } // extern "C"

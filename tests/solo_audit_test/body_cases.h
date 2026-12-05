@@ -1,3 +1,5 @@
+#include "../physics/brake_samples.h"
+
 // Run the hitch solver's body integrator with finite mass/inertia and empty
 // terrain query. The following tick starts with the previous tick's output.
 extern "C" void __fastcall Body_FrameIntegrate(BYTE*,void*,float);
@@ -51,6 +53,136 @@ bool Check() {
     printf("body word deltas signed zero=%d other=%d\n",zeroSign,other);
     printf("body frame snapshots=%d mismatches=%d\n",cases,errors);
     return !errors;
+}
+}
+
+// The per-wheel load is binary32. Steam adds the unrounded product to the
+// driven-wheel total before using that total to distribute engine force.
+extern "C" float __fastcall Wheels_DriveForces(BYTE*);
+namespace driven_wheels {
+static bool CheckDriveDistribution() {
+    using Drive = float (__thiscall*)(BYTE*);
+    BYTE original[11000], rebuilt[11000];
+    std::uint32_t seed = 0x81, digest = 2166136261u;
+    int errors = 0, wheels = 0;
+    for (int i = 0; i < 4096; ++i) {
+        const auto layout = brake_samples::driveLayout(seed, i);
+        memset(original, 0, sizeof original);
+        F(int, original, 3540) = layout.count;
+        F(float, original, 7316) = layout.engine;
+        F(float, original, 2616) = 1.f;
+        for (int j = 0; j < layout.count; ++j) {
+            F(WORD, original, 6564 + 2*j) = !layout.grounded[j];
+            F(int, original, 7092 + 4*j) = layout.driven[j];
+            F(float, original, 9840 + 4*j) = 1.f;
+            F(float, original, 6780 + 4*j) = 1.f;
+            F(float, original, 3360 + 4*j) = layout.load[j];
+            F(float, original, 2628 + 12*j) = 1.f;
+        }
+        memcpy(rebuilt, original, sizeof rebuilt);
+        reinterpret_cast<Drive>(0x4f3000)(original);
+        Wheels_DriveForces(rebuilt);
+        for (int j = 0; j < layout.count; ++j) {
+            const float& expected = F(float, original, 8340 + 12*j);
+            digest = axle_samples::hash(digest, &expected, 1);
+            if (F(DWORD, original, 8340 + 12*j) != F(DWORD, rebuilt, 8340 + 12*j)) ++errors;
+            ++wheels;
+        }
+    }
+    printf("drive share layouts=4096 wheels=%d steam=%08x mismatches=%d\n", wheels, digest, errors);
+    return errors == 0;
+}
+
+// Exercise the locked-wheel branch of the complete force calculation.
+// Braking exceeds grip for every sample. Steam supplies the independent
+// output vector for the portable test.
+static bool CheckSlidingBrake() {
+    using Drive = float (__thiscall*)(BYTE*);
+    BYTE original[11000] = {}, rebuilt[11000] = {};
+    F(int, original, 3540) = 1;
+    F(float, original, 9840) = 1.f;
+    F(float, original, 6780) = 1.f;
+    F(float, original, 10716) = 1.f;
+    F(float, original, 7320) = 50000.f;
+    F(float, original, 3528) = 10.f;
+    short& originalMs = *reinterpret_cast<short*>(0x6974c2);
+    short& rebuiltMs = F(short, KingBss, 0x6974c2 - 0x68a820);
+    const short oldOriginal = originalMs, oldRebuilt = rebuiltMs;
+    originalMs = rebuiltMs = 20;
+    std::uint32_t seed = 0x81, digest = 2166136261u;
+    int errors = 0;
+    for (int i = 0; i < 8192; ++i) {
+        const auto c = brake_samples::next(seed, i);
+        F(float, original, 3360) = c.load;
+        F(float, original, 6500) = c.contactFraction;
+        memcpy(original + 6404, c.direction, sizeof c.direction);
+        memcpy(rebuilt, original, sizeof rebuilt);
+        reinterpret_cast<Drive>(0x4f3000)(original);
+        Wheels_DriveForces(rebuilt);
+        const float* expected = reinterpret_cast<const float*>(original + 8628);
+        digest = axle_samples::hash(digest, expected, 3);
+        if (memcmp(expected, rebuilt + 8628, 3 * sizeof(float)) ||
+            F(int, original, 6612) != -1 || F(int, rebuilt, 6612) != -1) ++errors;
+    }
+    // At the traction boundary the requested difference can lie above
+    // the stored grip by less than half of a binary32 step.
+    int thresholdErrors = 0, sliding = 0;
+    F(int, original, 7092) = 1;
+    F(float, original, 28) = F(float, original, 3360) = 1.f;
+    F(float, original, 2724) = F(float, original, 2628) = F(float, original, 2616) = 1.f;
+    for (int driveSign : {-1, 1}) {
+        for (int direction : {-1, 1}) {
+            for (float brake : {0.f, 2.98023224e-8f, 5.96046448e-8f, 1.19209290e-7f, .5f}) {
+                F(float, original, 7316) = driveSign * 1.01f;
+                F(float, original, 6404) = static_cast<float>(direction);
+                F(float, original, 7320) = brake;
+                F(BYTE, original, 6596) = 0;
+                memcpy(rebuilt, original, sizeof rebuilt);
+                reinterpret_cast<Drive>(0x4f3000)(original);
+                Wheels_DriveForces(rebuilt);
+                sliding += F(int, original, 6612) != 0;
+                if (F(int, original, 6612) != F(int, rebuilt, 6612) ||
+                    F(BYTE, original, 6596) != F(BYTE, rebuilt, 6596)) ++thresholdErrors;
+            }
+        }
+    }
+    originalMs = oldOriginal;
+    rebuiltMs = oldRebuilt;
+    printf("sliding brake samples=8192 steam=%08x mismatches=%d\n", digest, errors);
+    printf("wheel grip boundary cases=20 sliding=%d mismatches=%d\n", sliding, thresholdErrors);
+    return errors == 0 && sliding == 8 && thresholdErrors == 0;
+}
+static bool Check() {
+    float force[2][2];
+    for (int side = 0; side < 2; ++side) {
+        BYTE body[11000] = {};
+        F(int,body,3540) = 4;
+        F(float,body,7316) = 100.f;
+        F(float,body,2616) = 1.f;
+        for (int i = 0; i < 4; ++i) {
+            F(WORD,body,6564 + 2*i) = i < 2;
+            F(int,body,7092 + 4*i) = i >= 2;
+            F(float,body,9840 + 4*i) = 0.7f;
+            F(float,body,6780 + 4*i) = 1.f;
+            F(float,body,2628 + 12*i) = 1.f;
+        }
+        F(float,body,3368) = 500.f;
+        F(float,body,3372) = 600.f;
+        short& frameMs = side ? F(short,KingBss,0x6974c2 - 0x68a820) : *(short*)0x6974c2;
+        short previous = frameMs;
+        frameMs = 20;
+        using Drive = float (__thiscall*)(BYTE*);
+        if (side) Wheels_DriveForces(body);
+        else reinterpret_cast<Drive>(0x4f3000)(body);
+        frameMs = previous;
+        force[side][0] = F(float,body,8364);
+        force[side][1] = F(float,body,8376);
+    }
+    printf("rear wheel load split X original=%.9g,%.9g rebuilt=%.9g,%.9g\n",
+           force[0][0], force[0][1], force[1][0], force[1][1]);
+    bool match = memcmp(force[0], force[1], sizeof(force[0])) == 0;
+    printf("rear wheel load split matches=%d\n", int(match));
+    return force[0][0] > 0 && force[0][1] > force[0][0] && match;
 }
 }
 

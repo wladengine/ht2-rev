@@ -1,0 +1,35 @@
+find_package(SDL3 3.2 CONFIG REQUIRED)
+add_library(ht2-sdl-window STATIC sdl_window.cpp)
+target_compile_features(ht2-sdl-window PUBLIC cxx_std_11)
+target_include_directories(ht2-sdl-window PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(ht2-sdl-window PUBLIC SDL3::SDL3)
+
+function(ht2_sdl_executable name source)
+    add_executable(${name} "${PROJECT_SOURCE_DIR}/${source}")
+    target_link_libraries(${name} PRIVATE ht2-sdl-window)
+    if(WIN32 AND TARGET SDL3::SDL3-shared)
+        add_custom_command(TARGET ${name} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:SDL3::SDL3-shared>" "$<TARGET_FILE_DIR:${name}>"
+            VERBATIM)
+    endif()
+endfunction()
+
+ht2_sdl_executable(ht2-sdl tools/sdl-platform/main.cpp)
+if(BUILD_TESTING)
+    ht2_sdl_executable(sdl-input-test tests/sdl-platform/input.cpp)
+    add_test(NAME sdl-input COMMAND sdl-input-test)
+    set_tests_properties(sdl-input PROPERTIES ENVIRONMENT "SDL_VIDEO_DRIVER=dummy" TIMEOUT 20)
+    if(WIN32)
+        option(HT2_TEST_DESKTOP "Exercise two native windows on the interactive desktop" OFF)
+        if(HT2_TEST_DESKTOP)
+            ht2_sdl_executable(sdl-desktop-test tests/sdl-platform/desktop_win.cpp)
+            target_link_libraries(sdl-desktop-test PRIVATE user32)
+            add_test(NAME sdl-windows-desktop COMMAND sdl-desktop-test)
+            add_test(NAME sdl-windows-focus COMMAND sdl-desktop-test --focus)
+            set_tests_properties(sdl-windows-focus PROPERTIES SKIP_RETURN_CODE 77)
+            set_tests_properties(sdl-windows-desktop sdl-windows-focus PROPERTIES
+                ENVIRONMENT "SDL_VIDEO_DRIVER=windows" RESOURCE_LOCK ht2_windows_desktop TIMEOUT 20)
+        endif()
+    endif()
+endif()

@@ -1,0 +1,17 @@
+name: Portable AI save reader
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  framing:
+    strategy:
+      matrix:
+        include:
+          - { os: windows-2022, preset: windows-msvc }
+          - { os: ubuntu-24.04, preset: linux-clang }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake --preset ${{ matrix.preset }}
+      - run: cmake --build --preset ${{ matrix.preset }}
+      - run: ctest --preset ${{ matrix.preset }}

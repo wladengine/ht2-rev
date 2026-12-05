@@ -89,6 +89,7 @@ bool Check() {
 
 extern "C" void __cdecl Task_TrafficJam();
 extern "C" int __cdecl Vehicle_Exists(int);
+extern "C" bool __cdecl Traffic_NearJam(BYTE* driver);
 namespace traffic_jam {
 static int __cdecl Exists(int id) { return id>=0 && id<4; }
 bool Check() {
@@ -116,6 +117,16 @@ bool Check() {
                 const bool expected=separation<20. && count-int(fastLeader)>2;
                 BYTE* flag=impl ? KingBss+(0x68d138-0x68a820) : (BYTE*)0x68d138;
                 if (*flag!=static_cast<BYTE>(expected)) ++errors;
+                // The reconstructed cleanup only removes unloaded traffic near
+                // a participant. The fast leader does not contribute a centre.
+                if (impl) {
+                    const double first = fastLeader ? separation : 0.0;
+                    BYTE unloaded[768] = {};
+                    for (double distance : {99.9, 100.0, 402.0}) {
+                        F(double, unloaded, 312) = first - distance;
+                        if (Traffic_NearJam(unloaded) != (expected && distance < 100.0)) ++errors;
+                    }
+                }
                 for (int i=0;i<count;++i) if (F(DWORD,drivers[i],96)!=0) ++errors;
             }
             ++cases;

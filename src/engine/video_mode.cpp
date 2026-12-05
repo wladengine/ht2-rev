@@ -3,6 +3,7 @@
 // window, and palette updates of the DirectDraw primary surface.
 
 #include "king.h"
+#include <stdio.h>
 
 #define F(type, p, off) (*(type*)((BYTE*)(p) + (off)))
 
@@ -201,8 +202,60 @@ KING_VAR(VmLabel, s_vm67fe04, 67fe04)
 KING_VAR(VmLabel, s_vm67fdf8, 67fdf8)
 
 // [FUN_5d4490..$L_5d4623] presents the frame: unlocks the primary, restores lost surfaces, blits (mode 2 without flipping, or windowed) or flips, then locks the primary again for the next frame
+extern "C" FILE* PlaytestTrace()
+{
+    static bool checked;
+    static FILE* stream;
+    if (!checked) {
+        checked = true;
+        wchar_t path[32768];
+        DWORD n = GetEnvironmentVariableW(L"HT2_PLAYTEST_TRACE",path,32768);
+        if (n && n < 32768) stream = _wfopen(path,L"wb");
+        if (stream) {
+            fputs("frame,uptime_ms,frame_number,x,y,z,forward_x,forward_y,beam_mode\n",stream);
+            fflush(stream);
+        }
+    }
+    return stream;
+}
+static void RecordPlaytestFrame(unsigned frame)
+{
+    static bool checked;
+    static FILE* output;
+    static LARGE_INTEGER frequency;
+    if (!checked) {
+        checked = true;
+        wchar_t path[32768];
+        DWORD length = GetEnvironmentVariableW(L"HT2_PLAYTEST_FRAME_TIMES", path, 32768);
+        if (length && length < 32768 && QueryPerformanceFrequency(&frequency))
+            output = _wfopen(path, L"wb");
+        if (output)
+            fprintf(output, "qpc_hz,%lld\nframe,qpc\n", frequency.QuadPart);
+    }
+    if (output) {
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        fprintf(output, "%u,%lld\n", frame, now.QuadPart);
+        if (!(frame & 255)) fflush(output);
+    }
+}
+void FinishHeadlampToeFrame();
+
 extern "C" void __cdecl Dd_Present()
 {
+    static unsigned frame;
+    static DWORD last;
+    ++frame;
+    FinishHeadlampToeFrame();
+    if (FILE* f = PlaytestTrace()) {
+        RecordPlaytestFrame(frame);
+        DWORD now = GetTickCount();
+        if (now - last >= 33) {
+            last = now;
+            fprintf(f,"present,%lu,%u\n",now,frame);
+            fflush(f);
+        }
+    }
     if (!g_ddMode)
         return;
     if (g_waitVsync)

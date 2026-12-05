@@ -17,6 +17,52 @@ def bind(library, name, result, *arguments):
     return function
 
 
+def click_menu(hwnd, x, y):
+    ui = c.windll.user32
+    rect = w.RECT()
+    if not ui.GetClientRect(hwnd, c.byref(rect)):
+        raise RuntimeError("Cannot measure the copied game's menu")
+    point = round(x * rect.right / 800) | round(y * rect.bottom / 600) << 16
+    for message, buttons in ((512, 0), (513, 1), (514, 0)):
+        ui.PostMessageW(hwnd, message, buttons, point)
+        time.sleep(0.16)
+
+
+def load_from_title(hwnd, process_handle, bss_offset):
+    reader = bind(c.WinDLL("kernel32", use_last_error=True), "ReadProcessMemory", w.BOOL,
+                  w.HANDLE, c.c_void_p, c.c_void_p, c.c_size_t, c.c_void_p)
+
+    def pointer(address):
+        result = w.DWORD()
+        if not reader(process_handle, address, c.byref(result), c.sizeof(result), None):
+            raise OSError(c.get_last_error(), f"Cannot read menu state at {address:#x}")
+        return result.value
+
+    # MainMenu_OnCommand(102) sets the single-player screen as the active
+    # child. Cold startup and debugger attachment can delay this transition.
+    deadline = time.monotonic() + 30
+    retry = 0
+    child = active = 0
+    while time.monotonic() < deadline:
+        menu = pointer(0x6CEC80 + bss_offset)
+        target = pointer(0x6CEC9C + bss_offset)
+        if menu and target:
+            child = pointer(menu + 372)
+            # Windows_SetActive records the actual input recipient in App+248.
+            # Both menu objects already exist while the startup movie is active.
+            active = pointer(0x696750 + 248 + bss_offset)
+            if child == target and active == target:
+                click_menu(hwnd, 385, 385)
+                return
+            if active == menu and not child and time.monotonic() >= retry:
+                c.windll.user32.PostMessageW(hwnd, 6, 1, 0)
+                click_menu(hwnd, 655, 141)
+                retry = time.monotonic() + 1
+        time.sleep(0.1)
+    raise RuntimeError(f"Single-player load menu did not open (root {menu:#x}, active {active:#x}, "
+                       f"child {child:#x}, expected {target:#x})")
+
+
 class Game:
     def __init__(self, proc, bss):
         self.proc = proc
@@ -76,12 +122,7 @@ class Game:
         raise RuntimeError("Game window did not open")
 
     def click(self, x, y):
-        rect = w.RECT()
-        self.ui.GetClientRect(self.hwnd, c.byref(rect))
-        point = round(x * rect.right / 800) | round(y * rect.bottom / 600) << 16
-        for message, buttons in ((512, 0), (513, 1), (514, 0)):
-            self.post(self.hwnd, message, buttons, point)
-            time.sleep(0.16)
+        click_menu(self.hwnd, x, y)
 
     def key(self, key, pressed):
         scan = self.ui.MapVirtualKeyW(key, 0)
@@ -95,11 +136,7 @@ class Game:
 
     def load(self):
         self.window()
-        self.post(self.hwnd, 6, 1, 0)
-        time.sleep(4)
-        self.click(655, 141)
-        time.sleep(1.3)
-        self.click(385, 385)
+        load_from_title(self.hwnd, self.proc._handle, self.bss)
         deadline = time.monotonic() + 48
         while time.monotonic() < deadline and self.proc.poll() is None:
             try:
@@ -260,6 +297,7 @@ class Approach:
 
 def drive(folder, match, data, bss, rdata, output):
     short = match == "short"
+    strong_contact = match == "strong"
     reference = 368.52 if short else 364.035
     records = data["records"]
     samples = [
@@ -329,6 +367,17 @@ def drive(folder, match, data, bss, rdata, output):
                         event = next(inputs, None)
                     if not short and reference + t < 369.08:
                         path.guide(game, rig, reference + t)
+                    if strong_contact and reference + t >= 369.08:
+                        # Add 15 horizontal speed units towards the recorded face once.
+                        # The ordinary collision, damage and ignition paths then run.
+                        for obj in rig:
+                            body = game.u32(obj + 21600)
+                            vx, vy, vz = game.floats(body + 64, 3)
+                            velocity = (vx - 15 * .240176916, vy + 15 * .970729113, vz)
+                            for address in (obj+432, obj+3316, obj+20688, body+64,
+                                            body+2568, body+9012, body+10832):
+                                game.vector(address, velocity)
+                        strong_contact = False
                     if held and reference + t >= 369.7:
                         for key in held:
                             game.key(key, False)

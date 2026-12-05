@@ -7,6 +7,8 @@
 #include "car.h"
 #include "vecmath.h"
 #include "x87.h"
+#include "../portable/wheel_surface.h"
+#include "../portable/wheel_probe.h"
 
 #define F(type, p, off) (*(type*)((BYTE*)(p) + (off)))
 
@@ -1181,7 +1183,7 @@ int __fastcall Wheels_FindGround(BYTE* s)
         if (r == 1) {
             float k = F(float, s, 3644 + i * 4);
             const float* nb = (const float*)(s + 248 + i * 248);
-            c[0] = k * nb[3] + nb[0], c[1] = k * nb[4] + nb[1], c[2] = k * nb[5] + nb[2];
+            ht2::physics::wheelContactPoint(c, nb, nb + 3, k);
             float t[3];
             Vec3_AddAssign((Vec3*)(s + 196), 0, (Vec3*)t, (const Vec3*)(nb + 3));
             F(float, s, 9904) = F(float, s, 9904) + F(float, s, 9840 + i * 4);
@@ -1260,7 +1262,6 @@ int __fastcall Wheels_FindGround(BYTE* s)
 // === a wheel on its surface (FUN_502780)
 
 extern "C" int __cdecl Patch_SegmentHits(const Vec3* p, const Vec3* a, const Vec3* b);
-extern "C" void Ws_RampValue(); KING_ALIAS("_Ws_RampValue", "@Ramp_Value@8")
 extern "C" void Ws_AddContact(); KING_ALIAS("_Ws_AddContact", "@Engine_AddContact@20")
 extern "C" void* __fastcall Camera_Get(BYTE* self, void*, void* out);
 extern "C" double __cdecl Vec3_Length(const Vec3* v);
@@ -1275,33 +1276,15 @@ KING_VAR(float, g_ws696bdc, 696bdc)
 KING_VAR(BYTE, g_ws702650, 702650)
 KING_VAR(float, g_ws64c450, 64c450)
 KING_VAR(float, g_ws64c254, 64c254)
-KING_VAR(float, g_ws64c250, 64c250)
 KING_VAR(float, g_ws64c40c, 64c40c)
-KING_VAR(float, g_ws64c304, 64c304)
-KING_VAR(float, g_ws64d690, 64d690)
-KING_VAR(float, g_ws64c260, 64c260)
-KING_VAR(float, g_ws64c968, 64c968)
-KING_VAR(float, g_ws64c338, 64c338)
-KING_VAR(float, g_ws64c320, 64c320)
 KING_VAR(float, g_ws64daac, 64daac)
 KING_VAR(float, g_ws64daa8, 64daa8)
-KING_VAR(float, g_ws64da94, 64da94)
-KING_VAR(float, g_ws64da90, 64da90)
-KING_VAR(float, g_ws64da7c, 64da7c)
-KING_VAR(float, g_ws64da78, 64da78)
 KING_VAR(double, g_ws64b5b8, 64b5b8)
 KING_VAR(double, g_ws64b918, 64b918)
 KING_VAR(double, g_ws64d318, 64d318)
 KING_VAR(double, g_ws64daa0, 64daa0)
-KING_VAR(double, g_ws64da98, 64da98)
-KING_VAR(double, g_ws64d338, 64d338)
-KING_VAR(double, g_ws64d668, 64d668)
 KING_VAR(double, g_ws64b840, 64b840)
-KING_VAR(double, g_ws64c958, 64c958)
-KING_VAR(double, g_ws64b5a0, 64b5a0)
 KING_VAR(double, g_ws64da88, 64da88)
-KING_VAR(double, g_ws64b6e0, 64b6e0)
-KING_VAR(double, g_ws64da80, 64da80)
 KING_VAR(double, g_ws64b668, 64b668)
 KING_VAR(double, g_ws64d0f0, 64d0f0)
 KING_VAR(double, g_ws64d378, 64d378)
@@ -1324,26 +1307,10 @@ static void Ws_Params(BYTE* s, int w, const int* mat)
     }
 }
 
-// the wheel's shake speed (+3676) pulled back by the travel speed v over m and kicked at random by a (times
-// the travel's root when root), limited to lim; the shake (+3644) follows within the given bounds
-static void Ws_Shake(BYTE* s, int w, float v, float m, float lim, double a, bool root, float dt, DWORD hi,
-    float hiLim, DWORD lo, float loLim)
+static void Ws_Shake(BYTE* s, int w, ht2::physics::Roughness surface, float speed, float dt)
 {
-    float q = (float)(x87_fabs(v) / m);
-    WS(3676) = (g_ws64c250 - q) * WS(3676);
-    double r = rand() * (double)g_ws64c254;
-    double t = r - ((double)v + m) / ((double)m + m);
-    t = t * a * ((root ? x87_sqrt(q) : q) * g_ws64c958 + g_ws64b5b8);
-    WS(3676) = (float)(t + WS(3676));
-    if (WS(3676) > lim)
-        WS(3676) = lim;
-    if (-lim > WS(3676))
-        WS(3676) = -lim;
-    WS(3644) = dt * WS(3676) + WS(3644);
-    if (WS(3644) > hiLim)
-        F(DWORD, s, 3644 + w * 4) = hi;
-    if (WS(3644) < loLim)
-        F(DWORD, s, 3644 + w * 4) = lo;
+    ht2::physics::advanceRoughness(surface, F(int, s, 10092), speed, WS(8092), dt,
+                                  rand(), WS(3644), WS(3676));
 }
 
 extern "C" {
@@ -1353,8 +1320,7 @@ extern "C" {
 // shake by the surface kind; the kind (13 inside a patch +10496), 0 without a material
 int __fastcall Wheel_Surface(BYTE* s, void*, BYTE* c, int w)
 {
-    float lim = 10.0f;
-    float v = WS(3644);
+    using ht2::physics::Roughness;
     memcpy(s + 3848 + w * 12, &g_ws702650, 12);
     F(int, s, 3816 + w * 4) = 0;
     F(int, s, 3944 + w * 4) = 0;
@@ -1436,7 +1402,7 @@ int __fastcall Wheel_Surface(BYTE* s, void*, BYTE* c, int w)
             shared = true;
             break;
         case 2: {
-            if (CallThis<float>(Ws_RampValue, s + 16164) == g_ws64c40c)
+            if (Ramp_Value(s + 16164, 0) == g_ws64c40c)
                 WS(9872) = (float)(WS(9872) * g_ws64da88);
             Ws_Params(s, w, F(const int*, c, 100));
             if (F(WORD, s, 6564 + w * 2))
@@ -1445,16 +1411,7 @@ int __fastcall Wheel_Surface(BYTE* s, void*, BYTE* c, int w)
                 F(int, s, 13520 + w * 4) = 1;
             if (F(WORD, s, 10048) && Ws_Slips(s, w, 6704, g_ws64daa0))
                 F(int, s, 13520 + w * 4) = 2;
-            float m;
-            int gm = F(int, s, 10092);
-            if (gm == 2)
-                lim = (float)(k * g_ws64d338), m = (float)(WS(8092) * g_ws64d338);
-            else if (gm == 1)
-                lim = (float)(k * g_ws64b5b8), m = (float)(WS(8092) * g_ws64b840);
-            else
-                lim = (float)(k * g_ws64b6e0), m = (float)(WS(8092) * g_ws64b6e0);
-            double kick = g_ws64b5b8 / (dt + g_ws64b5a0) * k * 2 / (k + g_ws64c450);
-            Ws_Shake(s, w, v, m, lim, kick, true, dt, 0x3DCCCCCD, g_ws64c304, 0xBDCCCCCD, g_ws64d690);
+            Ws_Shake(s, w, Roughness::loose, k, dt);
             break;
         }
         case 6:
@@ -1463,21 +1420,7 @@ int __fastcall Wheel_Surface(BYTE* s, void*, BYTE* c, int w)
             Ws_Params(s, w, F(const int*, c, 100));
             if (F(WORD, s, 6564 + w * 2))
                 break;
-            float q = (float)(x87_fabs(v) * g_ws64da80);
-            WS(3676) = (g_ws64c250 - q) * WS(3676);
-            double r = rand() * (double)g_ws64c254;
-            double t = (r - ((double)v + g_ws64c260) * g_ws64da7c) * (k / ((double)k + g_ws64c450));
-            t = t * (x87_sqrt(q) * g_ws64c958 + g_ws64b5b8);
-            WS(3676) = (float)(t + WS(3676));
-            if (WS(3676) > g_ws64c450)
-                F(DWORD, s, 3676 + w * 4) = 0x41200000;
-            if (WS(3676) < g_ws64c968)
-                F(DWORD, s, 3676 + w * 4) = 0xC1200000;
-            WS(3644) = dt * WS(3676) + WS(3644);
-            if (WS(3644) > g_ws64c338)
-                F(DWORD, s, 3644 + w * 4) = 0x3E99999A;
-            if (WS(3644) < g_ws64da78)
-                F(DWORD, s, 3644 + w * 4) = 0xBE99999A;
+            Ws_Shake(s, w, Roughness::uneven, k, dt);
             break;
         }
         case 3:
@@ -1495,26 +1438,7 @@ int __fastcall Wheel_Surface(BYTE* s, void*, BYTE* c, int w)
             if (F(WORD, s, 6564 + w * 2))
                 break;
             Ws_Params(s, w, F(const int*, c, 100));
-            float m;
-            if (F(const int*, c, 100)[1] == 9)
-                m = 0.05f, lim = 2.0f;
-            else
-                *(DWORD*)&m = 0x3E99999A;
-            double kick = (double)k * g_ws64c320 / ((double)k + g_ws64c450);
-            float q = (float)(x87_fabs(v) / m);
-            WS(3676) = (g_ws64c250 - q) * WS(3676);
-            double r = rand() * (double)g_ws64c254;
-            double t = (r - ((double)v + m) / ((double)m + m)) * kick * (q * g_ws64c958 + g_ws64b5b8);
-            WS(3676) = (float)(t + WS(3676));
-            if (WS(3676) > lim)
-                WS(3676) = lim;
-            if (-lim > WS(3676))
-                WS(3676) = -lim;
-            WS(3644) = dt * WS(3676) + WS(3644);
-            if (WS(3644) > m)
-                WS(3644) = m;
-            if (-m > WS(3644))
-                WS(3644) = -m;
+            Ws_Shake(s, w, sk == 9 ? Roughness::shallow : Roughness::soft, k, dt);
             break;
         }
         }
@@ -1537,19 +1461,11 @@ int __fastcall Wheel_Surface(BYTE* s, void*, BYTE* c, int w)
             }
             if (F(WORD, s, 10048) && Ws_Slips(s, w, 6704, g_ws64daa0))
                 F(int, s, 13520 + w * 4) = 2;
-            float m;
-            int gm = F(int, s, 10092);
-            if (gm == 2)
-                lim = (float)(k * g_ws64da98), m = (float)(WS(8092) * g_ws64d338);
-            else if (gm == 1)
-                lim = (float)(k * g_ws64d668), m = (float)(WS(8092) * g_ws64b5b8);
-            else
-                lim = k, m = (float)(WS(8092) * g_ws64b840);
-            double kick = g_ws64b5b8 / (dt + g_ws64b5a0) * k / (k + g_ws64c450);
-            Ws_Shake(s, w, v, m, lim, kick, true, dt, 0x3CA3D70A, g_ws64da94, 0xBCA3D70A, g_ws64da90);
+            Ws_Shake(s, w, Roughness::road, k, dt);
         }
     }
-    double g = CallThis<float>(Ws_RampValue, s + 16164) * (double)WS(9840) * g_ws696bdc;
+    // 0x503447 consumes the ramp result directly from the x87 stack.
+    double g = Ramp_Value(s + 16164, 0) * WS(9840) * g_ws696bdc;
     WS(9840) = (float)g;
     int gm = F(int, s, 10092);
     int mk = F(const int*, c, 100)[1];
@@ -2094,7 +2010,6 @@ KING_VAR(char, g_wg674a08, 674a08)
 KING_VAR(char, g_wg674a00, 674a00)
 KING_VAR(char, g_wg6749f4, 6749f4)
 KING_VAR(float, g_wg64c258, 64c258)
-KING_VAR(double, g_wg64b670, 64b670)
 KING_VAR(double, g_wg64b678, 64b678)
 
 // k times the car's side axis (+16 rows) for the wheel offsets
@@ -2151,22 +2066,18 @@ int __fastcall Wheel_FindGround(BYTE* s, void*, int keep, const Vec3* p, BYTE* o
     }
     if (F(int, s, 15444))
         return Wg_Done(t0, 1, 0);
+    const float hub[] = {P.x, P.y, P.z};
+    const float probeAxis[] = {D.x, D.y, D.z};
     int it = 1, r;
     for (;;)
     {
         F(Matrix, nd, 4) = g_identity;
-        double dt = Game_FrameTime();
-        float L = (float)((dt * x87_sqrt(F(float, s, 3520)) + F(float, s, 7028 + 4 * i)) * (it * it) + g_wg64b670);
         F(int, nd, 116) = 0;
         F(int, nd, 0) = 0;
-        double dx = (double)D.x * L;
-        float dy = (float)((double)D.y * L), dz = (float)((double)D.z * L);
-        F(float, nd, 76) = (float)(dx + P.x);
-        F(float, nd, 80) = (float)((double)dy + P.y);
-        F(float, nd, 84) = (float)((double)dz + P.z);
-        F(float, nd, 88) = (float)(P.x - dx);
-        F(float, nd, 92) = (float)((double)P.y - dy);
-        F(float, nd, 96) = (float)((double)P.z - dz);
+        float segment[6];
+        ht2::physics::wheelGroundSegment(segment, hub, probeAxis, Game_FrameTime(),
+                                         F(float, s, 3520), F(float, s, 7028 + 4*i), it);
+        memcpy(nd+76, segment, sizeof segment);
         F(int, nd, 120) = F(int, s, 10708);
         F(BYTE*, nd, 104) = F(int, s, 10076) ? obj : 0;
         if (F(int, s, 7156 + 4 * i))

@@ -15,6 +15,12 @@ extern "C" void eventBanner(int, char*);
 extern "C" int __fastcall Queue_PostEvent2(BYTE*, void*, int);
 
 namespace tanker_interactions {
+#ifdef STOCK_WORLD
+static constexpr bool originalRules = true;
+#else
+static constexpr bool originalRules = false;
+#endif
+static FILE* ruleReport;
 static int targetId, hidden, removed, sounds, refused, lossBanners;
 static char refusal[256];
 static BYTE resource[36], inactive[36], object[64], cab[22000], world[1024];
@@ -40,16 +46,17 @@ static void checkReceipt(BYTE* human) {
     currentNotice = notice;
     alignas(double) BYTE delivery[64] = {};
     field<double>(delivery, 48) = 5944.;
-    for (double integrity : {1., .75}) {
+    field<double>(delivery, 56) = 508.;
+    for (double integrity : {1., .75, .4375, 0.}) {
         field<int>(notice, 60) = 0;
         field<double>(delivery, 40) = integrity;
         require(ROUTINE(Media_AiEvent, 0x4d76b0)(human, 11, delivery) == 0 &&
                 field<int>(notice, 60) == 5 && field<int>(notice, 52) == 0, "ordinary delivery receipt");
         const int percent = field<int>(notice, 56);
-        require(percent == (integrity == 1. ? 0 : 25) &&
-                field<int>(global(0x6f3480), 0) == 5944 && field<int>(global(0x6f3484), 0) == 0,
-                "receipt shows damage percentage, fee and penalty");
-        fprintf(report, "receipt integrity=%.2f displayed=%d fee=5944 penalty=0\n", integrity, percent);
+        require(percent == int(100 * (originalRules ? 1 - integrity : integrity)) &&
+                field<int>(global(0x6f3480), 0) == 5944 && field<int>(global(0x6f3484), 0) == 508,
+                "receipt percentage, fee and penalty");
+        fprintf(ruleReport, "receipt integrity=%.2f displayed=%d fee=5944 penalty=508\n", integrity, percent);
     }
     currentNotice = previous;
 }
@@ -114,7 +121,13 @@ static void checkBlast(BYTE* human, bool loaded) {
     }
 }
 
-static void container(BYTE* human, bool tanker) {
+static void pressPickup() {
+    int m[4] = {20};
+    field<int>(global(0x6f33f4), 0) = 1;
+    require(ROUTINE(Game_PlayerMessage, 0x56ffd0)(m) == 1, "pickup handled");
+}
+
+static void container(BYTE* human, bool tanker, BYTE* compatibleBody = nullptr) {
     BYTE* head = field<BYTE*>(global(0x68cf6c), 0);
     BYTE* target = nullptr;
     for (BYTE* p = field<BYTE*>(head, 0); p != head; p = field<BYTE*>(p, 0)) {
@@ -163,22 +176,65 @@ static void container(BYTE* human, bool tanker) {
     } else require(start == field<BYTE*>(hold, 32), "ordinary truck starts empty");
     const double cash = field<double>(human, 136);
     field<int>(human, 536) = 9;
-    int m[4] = {20};
-    field<int>(global(0x6f33f4), 0) = 1;
-    require(ROUTINE(Game_PlayerMessage, 0x56ffd0)(m) == 1, "pickup handled");
-    require(sounds == 1 && hidden == 1 && removed == 1 && refused == int(tanker), "world pickup and refusal");
+    BYTE* trailerBefore = field<BYTE*>(human, 520);
+    BYTE* cabBefore = field<BYTE*>(human, 516);
     BYTE* queue = field<BYTE*>(global(0x68b99c), 0);
-    BYTE* task = field<BYTE*>(field<BYTE*>(queue, 0), 8);
-    require(field<BYTE*>(task, 48) == human && field<BYTE*>(task, 52) == target, "queued this container");
+    BYTE* previousTask = field<BYTE*>(queue, 0);
+    const int destination = field<int>(field<BYTE*>(item, 88), 12);
+    BYTE position[24];
+    memcpy(position, item + 32, sizeof(position));
+    pressPickup();
+    if (tanker && !originalRules) {
+        require(refused == 1 && sounds == 0 && hidden == 0 && removed == 0 &&
+                field<int>(global(0x6f33f4), 0) == 0 && field<BYTE*>(queue, 0) == previousTask &&
+                field<int>(human, 536) == 9 &&
+                field<double>(human, 136) == cash && field<BYTE*>(hold, 28) == start &&
+                !memcmp(start, saved, sizeof(saved)), "refusal preserves cargo, money, streak and task queue");
+        BYTE* found = field<BYTE*>(head, 0);
+        while (found != head && found != target) found = field<BYTE*>(found, 0);
+        require(found == target && field<BYTE*>(found, 8) == item && field<int>(item, 0) == targetId &&
+                field<int>(field<BYTE*>(item, 88), 12) == destination &&
+                !memcmp(position, item + 32, sizeof(position)), "same container, same place and destination");
+        fprintf(ruleReport, "refusal retained offer, position and fuel; streak=%d; hidden=%d removed=%d\n",
+                field<int>(human, 536), hidden, removed);
+        // Switch campaign manifests while the player remains at the same container.
+        hold = compatibleBody;
+        require(hold && field<BYTE*>(hold, 28) == field<BYTE*>(hold, 32), "empty compatible body");
+        field<BYTE*>(human, 520) = nullptr;
+        field<BYTE*>(human, 516) = hold;
+        pressPickup();
+    }
+    require(sounds == 1 && hidden == 1 && removed == 1 && refused == int(tanker), "pickup effects");
+    BYTE* pending = field<BYTE*>(queue, 0);
+    BYTE* task = field<BYTE*>(pending, 8);
+    require(pending != previousTask && field<BYTE*>(task, 48) == human &&
+            field<BYTE*>(task, 52) == target, "queued this container");
+    start = field<BYTE*>(hold, 28);
+    require(start && field<BYTE*>(hold, 32) == start + 144, "one consignment");
+    const double quantity = field<double>(start, 56);
+    if (originalRules && tanker) {
+        require(!memcmp(start, saved, sizeof(saved)), "8.1 retained only fuel");
+        fprintf(ruleReport, "refusal lost offer; streak=%d; hidden=%d removed=%d\n", field<int>(human, 536), hidden, removed);
+    } else {
+        require(field<int>(start, 0) == champagne && field<int>(start, 12) == destination &&
+                quantity > 0, "acquired champagne for the offered destination");
+    }
+    pressPickup(); // The model is gone, but the campaign task has not run yet.
+    require(field<BYTE*>(queue, 0) == pending, "no second pickup task");
     ROUTINE(Ai_PresentCheck, 0x41f940)(task);
     for (BYTE* p = field<BYTE*>(head, 0); p != head; p = field<BYTE*>(p, 0))
         require(field<int>(field<BYTE*>(p, 8), 0) != targetId, "present removed from campaign");
-    start = field<BYTE*>(hold, 28);
-    require(start && field<BYTE*>(hold, 32) == start + 144 && field<double>(human, 136) == cash, "one order, balance unchanged");
-    require(tanker ? !memcmp(start, saved, sizeof(saved)) : field<int>(start, 0) == champagne, "retained fuel or acquired champagne");
-    require(field<int>(human, 536) == 0, "container attempt resets the campaign race streak");
-    fprintf(report, "container tanker=%d refused=%d sound=%d hidden=%d removed=%d campaign=gone orders=1 goods=%d streak=9->%d\n",
-            tanker, refused, sounds, hidden, removed, field<int>(start, 0), field<int>(human, 536));
+    pressPickup();
+    require(field<BYTE*>(queue, 0) == pending && sounds == 1 && removed == 1 && hidden == 1 &&
+            field<BYTE*>(hold, 32) == field<BYTE*>(hold, 28) + 144 &&
+            field<double>(field<BYTE*>(hold, 28), 56) == quantity &&
+            field<double>(human, 136) == cash && field<int>(human, 536) == 0, "single committed pickup");
+    if (tanker && !originalRules) {
+        fprintf(ruleReport, "retry acquired one order, quantity=%.6f; duplicate presses before/after dispatch=0\n", quantity);
+        field<BYTE*>(human, 516) = cabBefore;
+        field<BYTE*>(human, 520) = trailerBefore;
+    }
+    fprintf(report, "container tanker=%d refused=%d completed=1\n", tanker, refused);
 }
 
 static void damage(BYTE* human, bool loaded) {

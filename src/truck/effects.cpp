@@ -6,6 +6,22 @@
 #define _CRT_SECURE_NO_WARNINGS     // strncpy as in the game
 #include <string.h>
 #include "vecmath.h"
+#include "scene_lights.h"
+#include "headlamp_optics.h"
+#ifdef HT2_VULKAN_ROAD
+#include "vulkan_road_abi.h"
+#endif
+
+extern int SubmittedHeadlampMode(const BYTE* source, bool& player);
+extern bool xenonHeadlamps;
+extern bool combinedPlayerMainBeam;
+extern float playerDippedHalogenGain;
+extern bool experimentalNightLighting;
+extern bool submittingMarketBays;
+#include "traffic_signal.h"
+#include "traffic_motion.h"
+#include <math.h>
+
 
 #define F(type, p, off) (*(type*)((BYTE*)(p) + (off)))
 
@@ -382,13 +398,26 @@ extern "C" int __cdecl Fx_LevelFromVehicleStep(int x)
 // ---------------------------------------------------------------------------
 // Effects
 
+// All three record types live in the same frame list. The render thread
+// constructs each record before it starts visiting the list.
+static BYTE* ReserveVehicleLightRecord(size_t bytes)
+{
+    BYTE* list = g_effectList;
+    if (!list || F(unsigned, list, 36) >= 255)
+        return nullptr;
+    BYTE* record = static_cast<BYTE*>(::operator new(bytes));
+    if (record) {
+        unsigned& count = F(unsigned, list, 36);
+        F(BYTE**, list, 32)[count++] = record;
+    }
+    return record;
+}
+
 // a light effect added to the effect list (up to 255)
 // [FUN_4b8320]
 extern "C" void __cdecl VehicleLight_QueueLamp(BYTE* vehicle, const Vec3* pos, const Vec3* direction, int lampIndex, int flags)
 {
-    if (!g_effectList)
-        return;
-    BYTE* e = (BYTE*)operator new(44);
+    BYTE* e = ReserveVehicleLightRecord(44);
     if (e) {
         F(int, e, 4) = 0;
         F(int, e, 12) = 0; F(int, e, 16) = 0; F(int, e, 20) = 0;
@@ -400,11 +429,6 @@ extern "C" void __cdecl VehicleLight_QueueLamp(BYTE* vehicle, const Vec3* pos, c
         F(int, e, 36) = lampIndex;
         F(int, e, 40) = flags;
         F(int, e, 4) = 2;
-    }
-    unsigned n = F(unsigned, g_effectList, 36);
-    if (n < 255) {
-        F(BYTE**, g_effectList, 32)[n] = e;
-        F(unsigned, g_effectList, 36) = n + 1;
     }
 }
 
@@ -773,7 +797,7 @@ struct FxMethods {
     void SparksAlloc();
     BYTE* RefClear() { F(int, SELF, 400) = 0; return SELF; }
     int RefEmpty() { return F(int, SELF, 400) == 0; }
-    void RefPush(void* p);
+    bool RefPush(void* p);
     void* RefPop();
     BYTE* Set8(const Vec3* a, const DWORD* b, int c, int d, int e, int f);
     void AddReflection(const void* src, int a);
@@ -1023,15 +1047,16 @@ void FxMethods::SparksAlloc()
     F(int, SELF, 52) = 0;
 }
 
-void FxMethods::RefPush(void* p)
+bool FxMethods::RefPush(void* p)
 {
     unsigned n = F(unsigned, SELF, 400);
     if (n >= 100) {
         Fx_Message("Reflection stack overflow", 0);
-        return;
+        return false;
     }
     F(void*, SELF, n * 4) = p;
     F(unsigned, SELF, 400) = n + 1;
+    return true;
 }
 
 void* FxMethods::RefPop()
@@ -1069,6 +1094,35 @@ void FxMethods::AddReflection(const void* src, int a)
 struct HardwareLightStorage {
     BYTE entries[255][120];
     alignas(DWORD) BYTE snapshots[255][80];
+    struct Candidate {
+        SceneDeviceLight light;
+        float brightness, coneSin, coneCos, innerCos, inverseDirectionLength;
+        float missingDiffuse[3];
+        int beamMode;
+        bool deviceEnabled, playerLamp, marketBay;
+        float axes[3][3];
+    } submitted[255];  // indexed by stable device ID
+    BYTE missingIds[255];
+    int missingCount;
+
+    void FindMissingDiffuse(int count, int capacity) {
+        if (missingCount >= 0) return;
+        missingCount = 0;
+        for (int j = 0; j < count; ++j) {
+            BYTE* entry = entries[j];
+            const int id = F(int, entry, 116);
+            Candidate& lamp = submitted[id];
+            bool on = F(int, entry, 112) != 0;
+            lamp.deviceEnabled = on;
+            // A lamp can still be fading or disabled when a room transition
+            // takes the submitted count back below the device limit.
+            if (!lamp.marketBay && !lamp.beamMode && count <= capacity) continue;
+            if (!lamp.beamMode && on && !memcmp(entry + 4, lamp.light.diffuse, 3 * sizeof(float))) continue;
+            for (int k = 0; k < 3; ++k)
+                lamp.missingDiffuse[k] = lamp.light.diffuse[k] - (on && !lamp.beamMode ? F(float, entry, 4 + 4*k) : 0.f);
+            missingIds[missingCount++] = (BYTE)id;
+        }
+    }
 };
 
 static void PreserveSubmittedLight(BYTE* light)
@@ -1117,6 +1171,7 @@ BYTE* FxMethods::LightsConstruct(unsigned n, void* dev)
     F(int, SELF, 8) = 0;
     F(int, SELF, 4) = 0;
     BYTE* p = (BYTE*)operator new(sizeof(HardwareLightStorage));
+    if (p) ((HardwareLightStorage*)p)->missingCount = -1;
     if (p)
         for (int i = 0; i < 255; i++)
             F(int, p, i * 120 + 112) = 0;
@@ -1143,8 +1198,14 @@ int FxMethods::LightsRelease(int a)
 {
     if (!F(int, SELF, 4) || !g_view)
         return 0x80004005;
-    int i = --F(int, SELF, 4);
-    BYTE* e = F(BYTE*, SELF, 12) + i * 120;
+    const int lastId = --F(int, SELF, 4);
+    BYTE* records = F(BYTE*, SELF, 12);
+    BYTE* last = records + lastId * 120;
+    BYTE* e = last;
+    // Selection sorts the records by priority. Lights_Add assigns the
+    // hardware ID in submission order, so it identifies the scope to pop.
+    while (e > records && F(int, e, 116) != lastId)
+        e -= 120;
     if (F(int, F(BYTE*, e, 104), 72) > 130) {
         if (F(int, e, 112)) {
             Com(g_lightDevice, 176, F(int, e, 116), 0);
@@ -1154,6 +1215,8 @@ int FxMethods::LightsRelease(int a)
         g_lightsOn--;
         Com(g_lightDevice, 176, F(int, e, 116), 0);
     }
+    if (e != last)
+        memmove(e, e + 120, last - e);
     return Lights_Choose((DWORD*)SELF, 0, (BYTE*)a);
 }
 
@@ -1296,9 +1359,7 @@ static inline BYTE* Fx_Material(const char* name, void* lib) { return Fx_FindByN
 // [FUN_4b83f0]
 extern "C" void __cdecl VehicleLight_QueueProjectedMark(const Vec3Bits* p, const Vec3Bits* n, int a, int b, int c)
 {
-    if (!g_effectList)
-        return;
-    DWORD* o = (DWORD*)operator new(48);
+    DWORD* o = reinterpret_cast<DWORD*>(ReserveVehicleLightRecord(48));
     if (o) {
         for (int i = 1; i <= 7; i++)
             o[i] = 0;
@@ -1310,11 +1371,6 @@ extern "C" void __cdecl VehicleLight_QueueProjectedMark(const Vec3Bits* p, const
         o[10] = b ? 1 : 0;
         o[11] = c;
         o[1] = 3;
-    }
-    BYTE* l = g_effectList;
-    if (F(unsigned, l, 36) < 255) {
-        F(DWORD**, l, 32)[F(unsigned, l, 36)] = o;
-        F(int, l, 36)++;
     }
 }
 
@@ -1537,6 +1593,323 @@ typedef int(__stdcall* LightCall176)(void* dev, int id, int on);
 static int LightSet(int id, BYTE* self) { return (*(LightCall2*)(*(BYTE**)g_lightDevice + 72))(g_lightDevice, id, self); }
 static int LightEnable(int id, int on) { return (*(LightCall176*)(*(BYTE**)g_lightDevice + 176))(g_lightDevice, id, on); }
 
+// Expand both the light's range and its outer spot cone by the receiver
+// radius. The per-vertex calculation below evaluates the exact range and cone.
+static bool ReachesMesh(const HardwareLightStorage::Candidate& c, const float* center, float radius)
+{
+    const auto& l = c.light;
+    if (!(c.brightness > 0.f)) return false;
+    if (l.type == 3 || radius <= 0.f) return true; // zero is the scene's unbounded sphere
+    const double x = center[0] - l.pos[0], y = center[1] - l.pos[1], z = center[2] - l.pos[2];
+    const double distance2 = x*x + y*y + z*z;
+    const double reach = double(l.range) + radius;
+    if (distance2 > reach * reach) return false;
+    if (l.type == 2 && c.inverseDirectionLength > 0 && c.coneCos > 0) {
+        const double along = (x*l.dir[0] + y*l.dir[1] + z*l.dir[2]) * c.inverseDirectionLength;
+        const double side = along * c.coneSin + radius;
+        if (along < -radius || side < 0 ||
+            (distance2 - along*along) * c.coneCos*c.coneCos > side*side) return false;
+    }
+    return true;
+}
+
+MeshLightScope* MeshLightScope::active = nullptr;
+
+MeshLightScope::MeshLightScope(BYTE* renderer, const float* sphere) : previous(active)
+{
+    active = this;
+    if (!g_hardwareLights || F(int, renderer, 8620) != 1)
+        return;
+    const int count = F(int, g_hardwareLights, 4);
+    const int capacity = F(int, g_hardwareLights, 0);
+    if (!count || !capacity || (!experimentalNightLighting && count <= capacity))
+        return;
+    auto* storage = F(HardwareLightStorage*, g_hardwareLights, 12);
+    storage->FindMissingDiffuse(count, capacity);
+    if (!storage->missingCount) return;
+    const float* m = (const float*)(renderer + 5216 + 48 * F(int, renderer, 8236));
+    float center[3];
+    for (int i = 0; i < 3; ++i)
+        center[i] = m[i]*sphere[0] + m[3+i]*sphere[1] + m[6+i]*sphere[2] + m[9+i];
+    // Upper bound on stretch from the maximum absolute row sum of M^T M.
+    float stretch2 = 0.f;
+    for (int i = 0; i < 3; ++i) {
+        float sum = 0.f;
+        for (int j = 0; j < 3; ++j)
+            sum += fabsf(m[3*i]*m[3*j] + m[3*i+1]*m[3*j+1] + m[3*i+2]*m[3*j+2]);
+        if (sum > stretch2) stretch2 = sum;
+    }
+    const float radius = sphere[3] * sqrtf(stretch2);
+    for (int j = 0; j < storage->missingCount; ++j) {
+        BYTE id = storage->missingIds[j];
+        if (ReachesMesh(storage->submitted[id], center, radius)) ids[used++] = id;
+    }
+    if (used) {
+        manager = g_hardwareLights;
+        world = m;
+        // Cofactor columns transform normals by the inverse transpose up to
+        // scale. Recover the sign for mirrors; Diffuse normalizes the result.
+        for (int j = 0; j < 3; ++j) {
+            const float* a = m + 3*((j+1)%3);
+            const float* b = m + 3*((j+2)%3);
+            for (int k = 0; k < 3; ++k)
+                normalTransform[3*j+k] = a[(k+1)%3]*b[(k+2)%3] - a[(k+2)%3]*b[(k+1)%3];
+        }
+        if (m[0]*normalTransform[0] + m[1]*normalTransform[1] + m[2]*normalTransform[2] < 0.f)
+            for (float& value : normalTransform) value = -value;
+    }
+}
+
+MeshLightScope::~MeshLightScope()
+{
+    active = previous;
+}
+
+MeshLightScope* MeshLightScope::Supplemental()
+{
+    return active && active->manager ? active : nullptr;
+}
+
+
+#ifdef HT2_VULKAN_ROAD
+bool suppressPlayerRoadLamps;
+void MeshLightScope::ExportColorVertex(ColorVertex& out, const float* p, const float* n) const
+{
+    for (int k=0;k<3;++k) {
+        out.point[k]=world[9+k]+p[0]*world[k]+p[1]*world[3+k]+p[2]*world[6+k];
+        out.normal[k]=n[0]*normalTransform[k]+n[1]*normalTransform[3+k]+n[2]*normalTransform[6+k];
+    }
+}
+int MeshLightScope::ExportColorLights(ColorLight* out, bool& shadows) const
+{
+    auto* storage=F(HardwareLightStorage*,manager,12);
+    int count=0;
+    shadows=false;
+    for (int i=0;i<used;++i) {
+        const auto& c=storage->submitted[ids[i]];
+        if (suppressPlayerRoadLamps && c.playerLamp && c.beamMode) continue;
+        auto& dst=out[count++];
+        const auto& l=c.light;
+        memcpy(dst.lamp.pos,l.pos,12);
+        dst.lamp.pos[3]=l.range;
+        memcpy(dst.lamp.right,c.axes[0],12);
+        memcpy(dst.lamp.forward,c.axes[1],12);
+        memcpy(dst.lamp.up,c.axes[2],12);
+        dst.lamp.right[3]=xenonHeadlamps?.83f:1.f;
+        dst.lamp.forward[3]=float(c.beamMode);
+        dst.lamp.up[3]=c.playerLamp && combinedPlayerMainBeam && experimentalNightLighting ?
+            headlamp_optics::dippedGain/headlamp_optics::mainGain*(xenonHeadlamps?1.f:playerDippedHalogenGain):0.f;
+        memcpy(dst.lamp.rgb,c.missingDiffuse,12);
+        dst.lamp.rgb[3]=c.playerLamp;
+        dst.lamp.attenuation[0]=l.att0;
+        dst.lamp.attenuation[1]=l.att1;
+        dst.lamp.attenuation[2]=l.att2;
+        dst.lamp.attenuation[3]=float(l.type);
+        memcpy(dst.direction,l.dir,12);
+        dst.direction[3]=c.inverseDirectionLength;
+        dst.cone[0]=c.coneCos;
+        dst.cone[1]=c.innerCos;
+        dst.cone[2]=l.falloff;
+        shadows |= c.playerLamp && c.beamMode && experimentalNightLighting;
+    }
+    return count;
+}
+int GetPlayerRoadLamps(RoadLamp *out) {
+    auto *lights = MeshLightScope::Supplemental();
+    if (!lights)
+        return 0;
+    auto all = lights->All();
+    auto *storage = F(HardwareLightStorage *, g_hardwareLights, 12);
+    int found = 0;
+    for (int j = 0; j < all.count && found < 2; j++) {
+        auto &c = storage->submitted[all.ids[j]];
+        if (!c.playerLamp || !c.beamMode)
+            continue;
+        auto &dest = out[found++];
+        memcpy(dest.pos, c.light.pos, 12);
+        dest.pos[3] = c.light.range;
+        dest.right[3] = xenonHeadlamps ? .83f : 1.f;
+        dest.forward[3] = float(c.beamMode);
+        dest.up[3] = combinedPlayerMainBeam ? (headlamp_optics::dippedGain / headlamp_optics::mainGain) *
+                                                  (xenonHeadlamps ? 1.f : playerDippedHalogenGain)
+                                            : 0.f;
+        dest.attenuation[0] = c.light.att0;
+        dest.attenuation[1] = c.light.att1;
+        dest.attenuation[2] = c.light.att2;
+        memcpy(dest.right, c.axes[0], 12);
+        memcpy(dest.forward, c.axes[1], 12);
+        memcpy(dest.up, c.axes[2], 12);
+        memcpy(dest.rgb, c.missingDiffuse, 12);
+    }
+    return found;
+}
+#endif
+
+void MeshLightScope::DeviceHeadlamps(bool enable) const
+{
+    auto* storage = F(HardwareLightStorage*, manager, 12);
+    for (int j = 0; j < used; ++j) {
+        const auto& c = storage->submitted[ids[j]];
+        if (c.beamMode && c.deviceEnabled)
+            LightEnable(ids[j], enable);
+    }
+}
+
+// Enclose the transformed batch in a world-space box. Test the full support
+// of the optical profile, including dim spill above the dipped cutoff.
+MeshLightScope::Candidates MeshLightScope::ForBounds(const float* low, const float* high,
+                                                     BYTE (&selected)[255]) const
+{
+    double center[3], extent[3];
+    for (int j = 0; j < 3; ++j) {
+        center[j] = world[9+j];
+        extent[j] = 0;
+        double magnitude = fabs(center[j]);
+        for (int k = 0; k < 3; ++k) {
+            const double a = double(world[3*k+j])*low[k], b = double(world[3*k+j])*high[k];
+            center[j] += (a+b)*.5;
+            extent[j] += fabs(a-b)*.5;
+            magnitude += fabs(a)+fabs(b);
+        }
+        // Diffuse forms its transformed position with float operands.
+        extent[j] += 1.e-5*(1.+magnitude);
+    }
+    auto* storage = F(HardwareLightStorage*, manager, 12);
+    int count = 0;
+    for (int i = 0; i < used; ++i) {
+        const auto& c = storage->submitted[ids[i]];
+        const auto& light = c.light;
+        if (light.type != 3) {
+            double delta[3], distance2 = 0.;
+            for (int j = 0; j < 3; ++j) {
+                delta[j] = center[j]-light.pos[j];
+                const double gap = fabs(delta[j])-extent[j];
+                if (gap > 0.) distance2 += gap*gap;
+            }
+            if (distance2 > double(light.range)*light.range) continue;
+            if (c.beamMode) {
+                double mid[3] = {}, span[3] = {};
+                for (int axis = 0; axis < 3; ++axis) {
+                    for (int j = 0; j < 3; ++j) {
+                        mid[axis] += delta[j]*c.axes[axis][j];
+                        span[axis] += extent[j]*fabs(c.axes[axis][j]);
+                    }
+                }
+                const double farthest = mid[1]+span[1];
+                // Outward-rounded limits enclose both full-beam lobes, or
+                // the entire dipped table. HID scales lateral slopes by .83.
+                const bool highBeam = c.beamMode == 2 && !(experimentalNightLighting && c.playerLamp && combinedPlayerMainBeam);
+                const double width = (highBeam ? .317 : .551)/(xenonHeadlamps ? .83 : 1.);
+                const double down = highBeam ? .250 : .551;
+                const double up = highBeam ? .130 : .181;
+                if (farthest <= 0. || fabs(mid[0])-span[0] > width*farthest ||
+                    mid[2]-span[2] > up*farthest || mid[2]+span[2] < -down*farthest) continue;
+            }
+        }
+        selected[count++] = ids[i];
+    }
+    return {selected, count};
+}
+
+DWORD MeshLightScope::Diffuse(Candidates candidates, const float* position, const float* normal, const float* material, const HeadlampFaceNormal* face, HeadlampReceiver receiver) const
+{
+    double point[3], n[3], rgb[3] = {};
+    for (int i = 0; i < 3; ++i) {
+        point[i] = world[9+i] + position[0]*world[i] + position[1]*world[3+i] + position[2]*world[6+i];
+        n[i] = normal[0]*normalTransform[i] + normal[1]*normalTransform[3+i] + normal[2]*normalTransform[6+i];
+    }
+    const double length = sqrt(n[0]*n[0] + n[1]*n[1] + n[2]*n[2]);
+    if (!(length > 0.)) return 0;
+    HeadlampFaceNormal highwayNormal;
+    if (receiver == HeadlampReceiver::Highway && face && face->weight && n[2] > 0.) {
+        // A shallow deck can share normals with a vertical barrier. Retain the
+        // authored slope along the actual grade, bounded by the triangle's grade.
+        const double horizontal = face->x*face->x + face->y*face->y;
+        const double along = (n[0]*face->x + n[1]*face->y)*face->z;
+        const double limit = n[2]*horizontal;
+        const double t = along <= 0. || limit <= 0. ? 0. : along >= limit ? 1. : along/limit;
+        const double norm = sqrt(t*t*horizontal + face->z*face->z);
+        highwayNormal = {float(t*face->x/norm), float(t*face->y/norm), float(face->z/norm), face->weight};
+        face = &highwayNormal;
+    }
+    auto* storage = F(HardwareLightStorage*, manager, 12);
+    for (int i = 0; i < candidates.count; ++i) {
+        const auto& c = storage->submitted[candidates.ids[i]];
+
+#ifdef HT2_VULKAN_ROAD
+        if (suppressPlayerRoadLamps && c.playerLamp && c.beamMode) continue;
+#endif
+        const auto& l = c.light;
+        double x, y, z, weight = 1.;
+        if (l.type == 3) {
+            x = -l.dir[0]; y = -l.dir[1]; z = -l.dir[2];
+            const double d = sqrt(x*x + y*y + z*z);
+            if (!(d > 0.)) continue;
+            weight /= d;
+        } else {
+            x = l.pos[0] - point[0]; y = l.pos[1] - point[1]; z = l.pos[2] - point[2];
+            const double d = sqrt(x*x + y*y + z*z);
+            if (!(d > 0.) || d > l.range) continue;
+            const double attenuation = l.att0 + d * (l.att1 + d * l.att2);
+            if (!(attenuation > 0.)) continue;
+            weight /= d * attenuation;
+            if (c.beamMode) {
+                const auto& m = c.axes;
+                const double ahead = -(x*m[1][0] + y*m[1][1] + z*m[1][2]);
+                if (!(ahead > 0.)) continue;
+                const float side = float(-(x*m[0][0] + y*m[0][1] + z*m[0][2])/ahead);
+                const float up = float(-(x*m[2][0] + y*m[2][1] + z*m[2][2])/ahead);
+                double beam = headlamp_optics::intensity(c.beamMode == 2, xenonHeadlamps, side, up);
+                if (c.beamMode == 2 && c.playerLamp && experimentalNightLighting && combinedPlayerMainBeam) {
+                    using namespace headlamp_optics;
+                    const double d2=d*d;
+                    if (d2*dippedQuadratic <= double(l.range)*l.range*mainQuadratic) {
+                        // The submitted light already carries main gain and attenuation.
+                        // Express dipped light in those units before the shared shadow test.
+                        const double gain=dippedGain*(xenonHeadlamps ? 1.f : playerDippedHalogenGain);
+                        beam += intensity(false,xenonHeadlamps,side,up) * (gain/mainGain) *
+                                attenuation/(1.+d2*dippedQuadratic);
+                    }
+                }
+                weight *= beam;
+            } else if (l.type == 2) {
+                double cosine = -(x*l.dir[0] + y*l.dir[1] + z*l.dir[2]) * c.inverseDirectionLength / d;
+                if (cosine < c.coneCos) continue;
+                if (cosine < c.innerCos && c.innerCos > c.coneCos) {
+                    const double fraction = (cosine - c.coneCos) / (c.innerCos - c.coneCos);
+                    weight *= l.falloff == 1.f ? fraction : pow(fraction, l.falloff);
+                }
+            }
+        }
+        double lambert = (n[0]*x + n[1]*y + n[2]*z) * weight / length;
+        if (c.beamMode && receiver == HeadlampReceiver::Bank && n[2] > 0.) {
+            // The rising bank shares upward-tilted corner normals with the verge.
+            // Ease its grazing response into the near-flat gravel at the toe.
+            double u = (n[2]/length - .67)/.19;
+            if (u > 0.) {
+                if (u > 1.) u = 1.;
+                lambert += u*u*(3.-2.*u)*(z*weight - lambert);
+            }
+        }
+        if (c.beamMode && face && face->weight && n[2] > 0.) {
+            const double ground = (face->x*x + face->y*y + face->z*z) * weight;
+            lambert += face->weight * (ground - lambert);
+        }
+        if (lambert>0. && c.playerLamp && c.beamMode && experimentalNightLighting &&
+            TerrainBlocksPlayerLamp(l.pos,point)) continue;
+        if (c.playerLamp && receiver == HeadlampReceiver::SignFront)
+            lambert *= 8.;
+        if (lambert > 0.)
+            for (int k = 0; k < 3; ++k) rgb[k] += c.missingDiffuse[k] * lambert;
+    }
+    DWORD color = 0;
+    for (int k = 0; k < 3; ++k) {
+        double value = rgb[k] * material[k];
+        color = (color << 8) | (value >= 1. ? 255 : value > 0. ? (DWORD)(255. * value + .5) : 0u);
+    }
+    return color;
+}
+
 // turns a hardware light on or off as its fade wants
 // [FUN_4cd270]
 extern "C" int __fastcall HardwareLight_ApplyEnableState(BYTE* self, void*, int on, int keep)
@@ -1629,6 +2002,36 @@ extern "C" int __fastcall Lights_Add(unsigned* self, void*, const void* rec, int
     F(unsigned, e, 116) = n;
     F(int, e, 112) = 0;
     memcpy(e, rec, 104);
+    if ((BYTE*)self == g_hardwareLights) {
+        auto* storage = (HardwareLightStorage*)self[3];
+        storage->missingCount = -1;
+        auto& candidate = storage->submitted[n];
+        memcpy(&candidate.light, rec, sizeof candidate.light);
+        candidate.marketBay = submittingMarketBays;
+        candidate.beamMode = SubmittedHeadlampMode((const BYTE*)fade, candidate.playerLamp);
+        if (candidate.beamMode) {
+            const BYTE* renderer = (const BYTE*)a;
+            const float* basis = (const float*)(renderer + 5216 + 48*F(int,renderer,8236));
+            for (int axis = 0; axis < 3; ++axis) {
+                const float* v = basis + 3*axis;
+                const float length = sqrtf(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]);
+                if (!(length > 0.f)) { candidate.beamMode = 0; break; }
+                for (int i = 0; i < 3; ++i) candidate.axes[axis][i] = v[i]/length;
+            }
+        }
+        const auto& light = candidate.light;
+        candidate.brightness = light.diffuse[0] * .299f + light.diffuse[1] * .587f + light.diffuse[2] * .114f;
+        if (light.type == 2) {
+            // Include both low-beam table corners, HID spread and the fallback aim.
+            const float halfAngle = candidate.beamMode ? .85f : light.phi * .5f;
+            candidate.innerCos = cosf(light.theta * .5f);
+            candidate.coneSin = sinf(halfAngle);
+            candidate.coneCos = cosf(halfAngle);
+            const float* d = light.dir;
+            float length = sqrtf(d[0]*d[0] + d[1]*d[1] + d[2]*d[2]);
+            candidate.inverseDirectionLength = length > 0.f ? 1.f / length : 0.f;
+        }
+    }
     F(int, e, 104) = fade;
     if (!(self[2] < self[0])) {
         self[1]++;
@@ -1876,10 +2279,7 @@ extern "C" {
 // [FUN_4b81c0] adds a new 264-byte light to the effect list (up to 255)
 void __cdecl EffectList_AddLight(const DWORD* a, int b, int c, const DWORD* d, int e, int g, const void* params)
 {
-    BYTE* lights = g_effectList;
-    if (!lights)
-        return;
-    BYTE* o = (BYTE*)operator new(264);
+    BYTE* o = ReserveVehicleLightRecord(264);
     if (o) {
         F(void*, o, 0) = g_vtbl64c244;
         F(int, o, 4) = 0;
@@ -1908,12 +2308,6 @@ void __cdecl EffectList_AddLight(const DWORD* a, int b, int c, const DWORD* d, i
             F(int, o, 256) = 0;
         }
         F(int, o, 4) = 1;
-    }
-    lights = g_effectList;
-    unsigned n = F(unsigned, lights, 36);
-    if (n < 255) {
-        F(BYTE**, lights, 32)[n] = o;
-        F(unsigned, lights, 36) = n + 1;
     }
 }
 
@@ -2410,9 +2804,27 @@ extern "C" Vec3* __cdecl Effect_Direction4cda20(Vec3* out, Bytes32 pos, int nega
     return out;
 }
 
+extern "C" bool __cdecl Ai_UsesRoadTraffic(BYTE* player);
+extern "C" BYTE* __cdecl Car_InListFrom16(BYTE*);
+
+static bool Traffic_HasLiveTrailer(BYTE* car)
+{
+    if (!F(BYTE*, car, 9528) || CallVirt<int>(car, 4) != 1 || !F(BYTE*, car, 21880))
+        return false;
+    BYTE* trailer = Car_InListFrom16(F(BYTE*, car, 9528));
+    return trailer && trailer == F(BYTE*, car, 21880) && CallVirt<int>(trailer, 4) == 2;
+}
+
 // [FUN_4cee70] Leave physics beyond 300, or from 100 with little lateral offset and flag 2 clear.
 extern "C" int __cdecl Traffic_ShouldLeavePhysics(BYTE* car)
 {
+    // The road representation has only one body pose. While the native
+    // resources are resident, keep a live articulated pair in its solver.
+    if (Traffic_HasLiveTrailer(car)) {
+        BYTE* player = F(BYTE*, car, 20636);
+        if (player && player != g_68b990 && Ai_UsesRoadTraffic(player))
+            return 0;
+    }
     Matrix m1, m2;
     BYTE* a = (BYTE*)SceneObj_Matrix1(F(BYTE*, g_game, 616) + 16, 0, &m1);
     BYTE* b = (BYTE*)SceneObj_Matrix1(car + 16, 0, &m2);
@@ -2503,9 +2915,14 @@ extern "C" void* __fastcall RefStack_Pop(BYTE* s, void*);
 extern "C" void __fastcall Fx_SpawnAt(BYTE* self, void*, int a, int b, const Vec3* at)
 {
     BYTE* o = (BYTE*)operator new(2220);
-    if (o)
-        o = Fx_SetVtbl89c(o, 0);
-    RefStack_Push(F(BYTE*, self, 76), 0, o);
+    if (!o)
+        return;
+    BYTE* stack = F(BYTE*, self, 76);
+    if (!M(stack)->RefPush(o)) {
+        ::operator delete(o);
+        return;
+    }
+    Fx_SetVtbl89c(o, 0);
     const Vec3* cam = (const Vec3*)(g_game + 1460);
     Vec3 d;
     d.x = (float)((double)at->x - cam->x);
@@ -2518,7 +2935,7 @@ extern "C" void __fastcall Fx_SpawnAt(BYTE* self, void*, int a, int b, const Vec
     else if (!(len >= 90.0f)) level = 0;
     else level = 2;
     if (!CallVirt<int>(o, 4, a, b, at, level)) {
-        void* x = RefStack_Pop(F(BYTE*, self, 76), 0);
+        void* x = RefStack_Pop(stack, 0);
         if (x)
             CallVirt(x, 0, 1);
     }
@@ -2706,9 +3123,14 @@ extern "C" Matrix* __cdecl Fx_VehicleMatrixAt(Matrix* out, BYTE* car, BYTE* h)
 }
 
 // [FUN_4d4620] the effect's level for a height x (its step into +16552), at most +16508
-extern "C" int __fastcall Fx_LevelForHeight(BYTE* s, void*, double x)
+extern "C" double __cdecl Ai_Clock();
+extern "C" int __cdecl Traffic_ThroughLane(BYTE* player, int outside, double width, int preferred, double requestedSpeed, bool* voluntary);
+extern bool refineAmbientTraffic;
+
+static int Traffic_SelectLevel(BYTE* s, double x, bool& voluntary)
 {
     int id = F(int, F(BYTE*, s, 16576), 20636);
+    voluntary = false;
     if (Player_Flags((BYTE*)id) & 0x4000)
         return Fx_LevelFromVehicleStep(F(int, F(BYTE*, F(BYTE*, s, 16576), 20636), 728));
     int n = (int)((x + 1.75) * 0.2857142857142857);
@@ -2722,7 +3144,16 @@ extern "C" int __fastcall Fx_LevelForHeight(BYTE* s, void*, double x)
         return level + 1;
     if (Player_Flags((BYTE*)(F(int, F(BYTE*, s, 16576), 20636))) & 0x8000000)
         return level + 1;
-    return F(int, s, 16508) <= level ? F(int, s, 16508) : level;
+    const int preferred = F(int, s, 16508) <= level ? F(int, s, 16508) : level;
+    if (level < (refineAmbientTraffic ? 1 : 2) || F(int, s, 16500) || (F(DWORD, s, 16496) & 16))
+        return preferred;
+    return Traffic_ThroughLane((BYTE*)id, level, F(double, s, 16552), preferred, F(double, s, 16560), &voluntary);
+}
+
+extern "C" int __fastcall Fx_LevelForHeight(BYTE* s, void*, double x)
+{
+    bool voluntary;
+    return Traffic_SelectLevel(s, x, voluntary);
 }
 
 extern "C" double __fastcall MarineCamera_HorizontalAngle(BYTE* self, void*);
@@ -5759,6 +6190,8 @@ void __cdecl Vehicle_LoadResource(int id)
         ResTable_Charge(r, 0, g_pc696ca0 + 704);
 }
 
+void __cdecl Car_PlaceAtRoadCentre(BYTE* car, const Matrix* anchor);
+
 // $L_4d8b60 (inside FUN_4d8b20): a present record's event (record it, kind): 1 creates its car object (by the
 // present's kind bits: a car, a trailer of table 6d24bc, a cargo) or updates the existing one's texture; 4
 // removes its world resource (not for the 101xxx ids); 0 for 1, else -1
@@ -6568,10 +7001,14 @@ extern "C" {
 // range); the best s+0 are switched on (s+8 their count), the rest off; the last failure
 int __fastcall Lights_Choose(DWORD* s, void*, BYTE* w)
 {
+    if ((BYTE*)s == g_hardwareLights)
+        ((HardwareLightStorage*)s[3])->missingCount = -1;
     if (!s[1]) {
         s[2] = 0;
         return 0;
     }
+    float cameraWorld[12];
+    bool haveCameraWorld = false;
     for (DWORD i = 0; i < s[1]; i++) {
         BYTE* r = (BYTE*)s[3] + i * 120;
         int kind = F(int, r, 0);
@@ -6579,13 +7016,13 @@ int __fastcall Lights_Choose(DWORD* s, void*, BYTE* w)
         double pri = base + Cl_Lum(r + 4) + Cl_Lum(r + 20) + Cl_Lum(r + 36);
         if (kind != 3) { // D3DLIGHT_DIRECTIONAL has no position-dependent falloff.
             float pf = (float)pri;
-            BYTE m[48];
-            for (int k = 0; k < 4; k++)
-                Vec3_ZeroThis((Vec3*)(m + k * 12), 0);
-            memcpy(m, g_7025f0, 48);
-            Node_GetWorld(F(BYTE*, F(BYTE*, g_view, 488), 80), 0, m);
+            if (!haveCameraWorld) {
+                memcpy(cameraWorld, g_7025f0, sizeof cameraWorld);
+                Node_GetWorld(F(BYTE*, F(BYTE*, g_view, 488), 80), 0, cameraWorld);
+                haveCameraWorld = true;
+            }
             Vec3 v, c;
-            v.Set((float)((double)F(float, m, 36) - F(float, r, 52)), (float)((double)F(float, m, 40) - F(float, r, 56)),
+            v.Set((float)((double)cameraWorld[9] - F(float, r, 52)), (float)((double)cameraWorld[10] - F(float, r, 56)),
                   0);
             c = v;
             double len = Vec3_Length(&c);
@@ -6596,12 +7033,34 @@ int __fastcall Lights_Choose(DWORD* s, void*, BYTE* w)
     CallC(Cl_qsort, (void*)s[3], s[1], 120, (void*)CompareHardwareLightPriorityDescending);
     s[2] = s[0] < s[1] ? s[0] : s[1];
     int hr = 0;
+    // Fading a displaced lamp used to leave it physically enabled for up
+    // to two seconds. Release those slots before activating the winners.
+    // The mesh receives the omitted diffuse colour through its vertex stream.
+    const bool crowded = (BYTE*)s == g_hardwareLights && s[1] > s[2];
+    if (crowded) {
+        for (DWORD i = s[2]; i < s[1]; ++i) {
+            BYTE* entry = (BYTE*)s[3] + i * 120;
+            BYTE* source = F(BYTE*, entry, 104);
+            if (F(int, source, 72) <= 130) {
+                Fade_RunStage(source, 0);
+                Fade_Touch(source);
+            }
+            if (F(int, entry, 112)) {
+                int e = LightEnable(F(int, entry, 116), 0);
+                if (e < 0) hr = e;
+                else {
+                    F(int, entry, 112) = 0;
+                    if (F(int, source, 72) <= 130) --g_lightsOn;
+                }
+            }
+        }
+    }
     for (DWORD i = 0; i < s[2]; i++) {
         int e = HardwareLight_ApplyEnableState((BYTE*)s[3] + i * 120, 0, 1, 0);
         if (e < 0)
             hr = e;
     }
-    for (DWORD i = s[2]; i < s[1]; i++) {
+    for (DWORD i = s[2]; !crowded && i < s[1]; i++) {
         int e = HardwareLight_ApplyEnableState((BYTE*)s[3] + i * 120, 0, 0, 0);
         if (e < 0)
             hr = e;
@@ -7266,6 +7725,8 @@ void __cdecl Car_WorldEvent(const int* m, BYTE* c)
 
 } // extern "C"
 
+extern "C" void __cdecl Player_Set884(BYTE* id, int v);
+
 // === launching a car along its road (FUN_4cf080)
 
 extern "C" void __fastcall Car_SetInMode(BYTE* self, void*, int mode);
@@ -7299,16 +7760,36 @@ void __cdecl Car_Launch(BYTE* c, int p, int* flags, int mark)
             Player_SetFlags((BYTE*)p, *flags);
         }
     }
-    if (speed > g_lc64ca88)
-        speed = 25.0;
     Vec3 n;
     const Vec3* u = Vec3_Normalized(&n, &dir);
+    if (speed > g_lc64ca88)
+        speed = 25.0;
+    // The campaign speed in info+160 is filtered over time. The preceding
+    // road displacement supplies the ordinary driver's launch velocity.
+    if (mark && p != g_noVehicle68b990 && F(int, c, 10924) == 2 &&
+        F(int, p, 884) != 4096 && !(*flags & 4) && !F(BYTE, p, 496) &&
+        Ai_UsesRoadTraffic((BYTE*)p)) {
+        double forward = F(double, p, 352)*u->x + F(double, p, 360)*u->y + F(double, p, 368)*u->z;
+        if (forward >= 0 && forward < 100)
+            speed = forward > 25.0 ? 25.0 : forward;
+    }
     Vec3 v;
     v.x = (float)(speed * u->x);
     v.y = (float)(speed * u->y);
     v.z = (float)(speed * u->z);
+    Vec3 spin = g_lc702650;
+    traffic_motion::Snapshot motion;
+    if (traffic_motion::Take((BYTE*)p, F(int, c, 10420), motion)) {
+        BYTE* cab = F(BYTE*, c, 21600);
+        F(int, cab, 16476) = motion.halfLane;
+        F(int, cab, 16508) = motion.targetLane;
+        F(DWORD, cab, 16496) = (F(DWORD, cab, 16496) & ~16u) | (motion.targetOrdered << 4);
+        Player_Set884((BYTE*)p, motion.halfLane / 2);
+        memcpy(&v, motion.linear, sizeof(v));
+        memcpy(&spin, motion.angular, sizeof(spin));
+    }
     CallVirt(b, 144, &v, 0);
-    CallVirt(b, 148, &g_lc702650, 0);
+    CallVirt(b, 148, &spin, 0);
     Car_SetInMode(c, 0, 1);
     Body_SetMotionMode(b, 0, 3);
 }
@@ -8141,6 +8622,7 @@ extern "C" {
 
 // [FUN_4ca7e0] casts car's shadows sh1 / sh2 (mode 1: one, 2: both) down from its box center onto what lies
 // below, through 70ebf8's shadow list
+
 void __cdecl Fx_CarShadows(BYTE* car, BYTE* sh1, BYTE* sh2, int mode)
 {
     if (!car)
@@ -10259,6 +10741,7 @@ extern "C" BYTE* __fastcall Fx_ObjectInit(BYTE* s, void*, int a, int b, const ch
                                           const void* data, int d, int e, int f);
 extern "C" int __fastcall Resources_SetData(BYTE** s, void*, int id, int a, unsigned size, const void* data);
 extern "C" int __cdecl AI_RoomFlags4096(int id);
+extern "C" bool __cdecl Ai_UsesRoadTraffic(BYTE* player);
 extern "C" void Cs_M1(); KING_ALIAS("_Cs_M1", "@SceneObj_Matrix1@12")
 extern "C" int __fastcall Fx_Get12(BYTE* s, void*);
 extern "C" int __fastcall Fx_Get9544(BYTE* s, void*);
@@ -10294,7 +10777,11 @@ void __cdecl Car_StoreState(BYTE* c)
     BYTE* res = (BYTE*)Resources_Get((BYTE**)(g_cs696ca0 + 704), 0, F(int, c, 360));
     if (!res)
         return;
-    AI_RoomFlags4096(F(int, c, 20636));
+    // A road follower still occupies its lane after the model streams out.
+    BYTE* driver = F(BYTE*, c, 20636);
+    traffic_signal::Cancel(driver);
+    if (!Ai_UsesRoadTraffic(driver) || (F(DWORD, driver, 96) & 1) || Traffic_HasLiveTrailer(c))
+        AI_RoomFlags4096((int)driver);
     memcpy(rec, F(BYTE*, res, 24), 300);
     memcpy(rec + 48, state, 196);
     F(float, rec, 244) = CallVirt<float>(c, 84);
@@ -10310,12 +10797,16 @@ extern "C" void As_Zero(); KING_ALIAS("_As_Zero", "_Effect_Zero")
 extern "C" void As_HasItems(); KING_ALIAS("_As_HasItems", "_Player_HasRouteHops")
 extern "C" void As_M1(); KING_ALIAS("_As_M1", "@SceneObj_Matrix1@12")
 extern "C" int __cdecl Traffic_ShouldLeavePhysics(BYTE* car);
+extern "C" void __cdecl Traffic_BeginRoadReturn(BYTE* car);
 extern "C" void __cdecl Fx_ParkVehicle(BYTE* car, int id, DWORD* flags);
 extern "C" int __cdecl Traffic_ShouldEnterPhysics(BYTE* obj);
 extern "C" void __cdecl As_Room(LrPos pos, LrRoom* out); KING_ALIAS("_As_Room", "_Road_GetRoadParameters")
 extern "C" int __fastcall Fx_LevelForHeight(BYTE* s, void*, double x);
 extern "C" BYTE* __cdecl As_Orient(BYTE* out, int player, LrPos pos); KING_ALIAS("_As_Orient", "_Ai_GetOrientationSmoothedF")
 extern "C" void __cdecl Player_Set884(BYTE* id, int v);
+extern "C" bool __cdecl Ai_UsesRoadTraffic(BYTE* player);
+extern "C" int __cdecl Traffic_ApproachLane(BYTE* player, LrPos pos, int desired, double* remaining, bool coupled);
+extern "C" double __cdecl Traffic_MergeRoom(BYTE* player, int lane, int requested, double width, double travel, bool allowStraightCrawl);
 extern "C" void As_Set976(); KING_ALIAS("_As_Set976", "_Player_Set976")
 extern "C" int __stdcall As_Light(BYTE* node, Vec3 p, void* fn, BYTE* c); KING_ALIAS("_As_Light@24", "_Light_Set@24")
 extern "C" void __fastcall Tables2_Set(BYTE** self, void*, const BYTE* src, unsigned i);
@@ -10337,6 +10828,88 @@ KING_VAR(float, g_as64ca90, 64ca90)
 KING_VAR(double, g_as64b678, 64b678)
 
 extern "C" {
+
+static BYTE* TrafficLoadedCar(BYTE* player)
+{
+    int id = F(int, player, 84);
+    if (id == -1 || !g_as696ca0)
+        return nullptr;
+    BYTE* record = VehicleById(g_as696ca0, id);
+    BYTE* car = record ? F(BYTE*, record, 28) : nullptr;
+    return car && F(BYTE*, car, 20636) == player ? car : nullptr;
+}
+
+} // extern "C"
+
+bool traffic_motion::Capture(BYTE* player, traffic_motion::Snapshot& state)
+{
+    BYTE* car = TrafficLoadedCar(player);
+    if (!car || F(int, car, 10924) != 1 || Traffic_HasLiveTrailer(car))
+        return false;
+    BYTE* cab = F(BYTE*, car, 21600);
+    if (!cab)
+        return false;
+    state.model = F(int, car, 10420);
+    state.halfLane = F(int, cab, 16476);
+    state.targetLane = F(int, cab, 16508);
+    state.targetOrdered = (F(DWORD, cab, 16496) >> 4) & 1;
+    memcpy(state.linear, car + 432, sizeof(state.linear));
+    memcpy(state.angular, car + 444, sizeof(state.angular));
+    return state.halfLane / 2 == F(int, player, 884);
+}
+
+extern "C" {
+
+// Restore the road follower's occupied lane on the first frame after
+// streaming. The resource's cached transform can still use the inner lane.
+void __cdecl Vehicle_AlignRoadBody(int id, BYTE* player, int lane, bool initial)
+{
+    BYTE* record = VehicleById(g_pc696ca0, id);
+    BYTE* car = record ? F(BYTE*, record, 28) : nullptr;
+    if (!car || F(BYTE*, car, 20636) != player)
+        return;
+    Matrix anchor = F(Matrix, F(BYTE*, record, 24), 248);
+    LrPos pos;
+    Ai_GetPositionId((DWORD*)&pos, player);
+    if (F(int, car, 10924) == 2 && (int)pos.d[0] >= 0 && lane >= 0 && lane != 4096) {
+        LrRoom room = {};
+        As_Room(pos, &room);
+        double halfWidth = room.width * 0.5;
+        int count = (int)((halfWidth + 1.75) / 3.5);
+        if (lane < count) {
+            Matrix road, shift;
+            As_Orient((BYTE*)&road, (int)player, pos);
+            if (initial) {
+                double x = anchor.m[9]-road.m[9], y = anchor.m[10]-road.m[10], z = anchor.m[11]-road.m[11];
+                double lateral = x*road.m[0] + y*road.m[1] + z*road.m[2];
+                double along = x*road.m[3] + y*road.m[4] + z*road.m[5];
+                double width = halfWidth/count;
+                if (lateral > lane*width && lateral < (lane+1)*width && fabs(along) < 1.0) {
+                    Player_Set884(player, lane);
+                    Car_PlaceAtRoadCentre(car, &anchor);
+                    return;
+                }
+            }
+            Vec3 offset = {(float)((lane + 0.5) * halfWidth / count), 0, 0};
+            Matrix_Multiply(&anchor, Matrix_Translation(&shift, offset), &road);
+            Player_Set884(player, lane);
+        }
+    }
+    Car_PlaceAtRoadCentre(car, &anchor);
+}
+
+// A route event can order a particular lane before the turn. Read the
+// command without updating another driver's cab or running its speed policy.
+int __cdecl Traffic_CommandedLane(BYTE* player)
+{
+    if (!Ai_UsesRoadTraffic(player))
+        return -1;
+    BYTE* car = TrafficLoadedCar(player);
+    if (!car)
+        return -1;
+    BYTE* cab = F(BYTE*, car, 21600);
+    return cab && (F(DWORD, cab, 16496) & 16) ? F(int, cab, 16508) : -1;
+}
 
 // [FUN_4cf620] AI car c of its player (+20636) with flags *flags: its lamps by the time of day, its frame offset
 // (+21040) checked for parking or launching, then on its road (unless *flags & 1) its smoothed frame (+20640)
@@ -10369,11 +10942,16 @@ int __cdecl Ai_CarFrame(BYTE* c, int* flags)
     Vec3_AddAssign((Vec3*)&M.m[9], 0, &tmp, &off);
     if (*flags & 1)
     {
-        if (Traffic_ShouldLeavePhysics(c))
+        if (Traffic_ShouldLeavePhysics(c)) {
+            if (player != g_as68b990 && !F(BYTE, player, 496) && Ai_UsesRoadTraffic((BYTE*)player))
+                Traffic_BeginRoadReturn(c);
             Fx_ParkVehicle(c, F(int, c, 20636), (DWORD*)flags);
+        }
     }
     else if (Traffic_ShouldEnterPhysics(c))
         Car_Launch(c, F(int, c, 20636), flags, 1);
+    else
+        traffic_motion::Forget((BYTE*)player);
     BYTE* cab = F(BYTE*, c, 21600);
     F(int, cab, 16504) = (*flags & 0x80) ? 0 : 1;
     if (!(*flags & 1))
@@ -10389,14 +10967,55 @@ int __cdecl Ai_CarFrame(BYTE* c, int* flags)
         info.m_36 = -1;
         info.m_40 = -1;
         As_Room(pid, &info);
-        int lvl = Fx_LevelForHeight(cab, 0, info.width * g_as64b6e0);
+        bool voluntary;
+        int lvl = Traffic_SelectLevel(cab, info.width * g_as64b6e0, voluntary);
+        double remaining;
+        lvl = Traffic_ApproachLane((BYTE*)player, pid, lvl, &remaining, false);
         Matrix O, I, Tr, X;
         As_Orient((BYTE*)&O, F(int, c, 20636), pid);
         const float* R = Matrix_Inverse(&I, &O)->m;
         double hx = (double)R[6] * F(float, c, 20684) + (double)R[3] * F(float, c, 20680) +
                     (double)R[0] * F(float, c, 20676) + R[9];
+        // A route order, a lane drop or a body turning back onto its own
+        // carriageway takes precedence over a voluntary pass.
+        const bool discretionary = voluntary && remaining < 0 && F(int, c, 10924) == 2 &&
+                                   hx >= 0 && hx < info.width * g_as64b6e0;
+        if (discretionary)
+            lvl = traffic_signal::Request((BYTE*)player, F(int, player, 884), lvl, Ai_Clock());
+        else
+            traffic_signal::Cancel((BYTE*)player);
         double f = x87_pow_mul(g_as64ca98, F(double, g_as696ca0, 2960), g_as64b780);
         double val = (lvl + g_as64b6e0) * F(double, cab, 16552) * (g_as64c250 - f) + hx * f;
+        int occupiedLane = lvl;
+        if (player != g_as68b990 && Ai_UsesRoadTraffic((BYTE*)player)) {
+            const int lane = F(int, player, 884);
+            const double laneWidth = F(double, cab, 16552);
+            double destination = (lvl + 0.5) * laneWidth;
+            if (Traffic_MergeRoom((BYTE*)player, lane, lvl, laneWidth, 1.0, false) == 0) {
+                destination = (lane + 0.5) * laneWidth;
+                val = hx + (destination - hx) * (1.0 - f);
+            }
+            // The previous anchor in the new road frame. Limit the crossing speed and
+            // slope so widening the road cannot slide a stopped car across it.
+            double hy = (double)R[7] * F(float, c, 20684) + (double)R[4] * F(float, c, 20680) +
+                        (double)R[1] * F(float, c, 20676) + R[10];
+            double limit = 1.5 * F(double, g_as696ca0, 2960);
+            double travelLimit = 0.25 * fabs(hy);
+            if (travelLimit < limit)
+                limit = travelLimit;
+            if (limit < 0)
+                limit = 0;
+            if (val > hx + limit)
+                val = hx + limit;
+            else if (val < hx - limit)
+                val = hx - limit;
+            if (discretionary)
+                val = hx + traffic_signal::LateralStep((BYTE*)player, lane, hx, laneWidth, destination - hx,
+                                                       val - hx,
+                                                       limit, F(double, g_as696ca0, 2960));
+            if (laneWidth > 0)
+                occupiedLane = val > 0 ? (int)(val / laneWidth) : 0;
+        }
         Vec3 v;
         v.x = (float)(val * g_as702640.x);
         v.y = (float)(val * g_as702640.y);
@@ -10409,7 +11028,9 @@ int __cdecl Ai_CarFrame(BYTE* c, int* flags)
         F(float, c, 20692) = (float)(tn.y * (double)g_as64ca90);
         F(float, c, 20696) = (float)(tn.z * (double)g_as64ca90);
         F(Vec3, c, 20712) = g_asEye;
-        Player_Set884((BYTE*)(F(int, c, 20636)), lvl);
+        Player_Set884((BYTE*)(F(int, c, 20636)), occupiedLane);
+        if (F(double, cab, 16552) > 0)
+            traffic_signal::Position((BYTE*)player, val / F(double, cab, 16552));
         cab = F(BYTE*, c, 21600);
     }
     Matrix P;
@@ -10501,13 +11122,6 @@ static int Ad_Clock()
     return (int)Tsc_Now();
 }
 
-static void Ad_Finish(BYTE* s, const char* t)
-{
-    Ad_Trace(t);
-    Body_TakeMode(s, 0);
-    Ad_Trace(&g_ad672aa8);
-}
-
 static void Ad_Show(BYTE* s, double v)
 {
     Car_SetSteerShown(s, 0, v);
@@ -10523,13 +11137,354 @@ static Vec3 Ad_Cross(const Vec3& b, const Vec3& c)
     return r;
 }
 
+struct TrafficBounds {
+    float low[3], high[3];
+};
+
+// The primary collision points are already in the frame of SceneObj_Matrix1.
+// Raw model bounds are relative to the mesh origin, several metres away
+// from the body origin on some cars.
+static TrafficBounds TrafficBodyBounds(BYTE* car)
+{
+    TrafficBounds bounds;
+    BYTE* body = car + 16;
+    const int count = F(int, body, 3572);
+    if (count > 0 && count <= 20) {
+        const Vec3* points = &F(Vec3, body, 3592);
+        for (int j = 0; j < 3; ++j) {
+            bounds.low[j] = bounds.high[j] = F(float, points, 4*j);
+            for (int i = 1; i < count; ++i) {
+                const float v = F(float, points + i, 4*j);
+                if (v < bounds.low[j]) bounds.low[j] = v;
+                if (v > bounds.high[j]) bounds.high[j] = v;
+            }
+        }
+    } else {
+        // A body without initialized collision points retains its legacy bounds.
+        const float* model = (const float*)(&g_ad697db8 + 2416 * F(int, car, 10420));
+        memcpy(bounds.low, model + 6, sizeof(bounds.low));
+        memcpy(bounds.high, model + 3, sizeof(bounds.high));
+    }
+    return bounds;
+}
+
+// Project the neighbour's body box onto one local axis of the subject.
+static void RearBoxInterval(const float* axis, const float* origin, const Matrix& other,
+                            const TrafficBounds& bounds, double& low, double& high)
+{
+    low = high = (other.m[9] - origin[0]) * axis[0] + (other.m[10] - origin[1]) * axis[1]
+               + (other.m[11] - origin[2]) * axis[2];
+    for (int i = 0; i < 3; ++i) {
+        const float* basis = other.m + 3*i;
+        double dot = double(basis[0])*axis[0] + double(basis[1])*axis[1] + double(basis[2])*axis[2];
+        double a = dot * bounds.low[i], b = dot * bounds.high[i];
+        low += dot >= 0 ? a : b;
+        high += dot >= 0 ? b : a;
+    }
+}
+
+// A second-ranked player can be on the path ahead at a crossing. Use the
+// two collision envelopes to keep a parked observer off the carriageway
+// from changing the tyre simulation of a whole queue.
+extern "C" bool __cdecl Traffic_PlayerInPath(BYTE* car, BYTE* playerCar)
+{
+    Matrix m, p;
+    SceneObj_Matrix1(car + 16, 0, &m);
+    SceneObj_Matrix1(playerCar + 16, 0, &p);
+    const TrafficBounds bounds = TrafficBodyBounds(car);
+    const TrafficBounds playerBounds = TrafficBodyBounds(playerCar);
+    double low, high;
+    RearBoxInterval(m.m, m.m + 9, p, playerBounds, low, high);
+    if (high < bounds.low[0] - 1.0 || low > bounds.high[0] + 1.0)
+        return false;
+    RearBoxInterval(m.m + 3, m.m + 9, p, playerBounds, low, high);
+    return high >= bounds.low[1];
+}
+
+extern "C" int __cdecl CarType_Class(int type);
+KING_VAR(int, trafficModelCount, 6ce32c)
+
+// Bound the whole rigid body at its original road anchor. Only a positive
+// clearance from the actual neighbour can override an indirect graph push.
+extern "C" bool __cdecl Traffic_ClearLongitudinally(BYTE* player, BYTE* other, LrPos pos)
+{
+    BYTE* car = TrafficLoadedCar(other);
+    if (!car || F(int, car, 10924) != 2 || Traffic_HasLiveTrailer(car))
+        return false;
+    BYTE* record = VehicleById(g_as696ca0, F(int, player, 84));
+    BYTE* data = record ? F(BYTE*, record, 24) : nullptr;
+    if (!data)
+        return false;
+    const int model = F(int, data, 0) % 1000;
+    if (model < 0 || model >= trafficModelCount || CarType_Class(model) > 1 ||
+        (F(DWORD, player, 96) & 1) || F(BYTE*, player, 520))
+        return false;
+    Matrix road, body;
+    As_Orient((BYTE*)&road, (int)player, pos);
+    SceneObj_Matrix1(car + 16, nullptr, &body);
+    // Car_Centre lies within the contact-point range. The full body length
+    // on either side of that anchor is conservative for a rigid vehicle.
+    const float* own = (const float*)(&g_ad697db8 + 2416 * model);
+    const double length = own[4] - own[7];
+    if (length <= 0)
+        return false;
+    double lo, hi;
+    const TrafficBounds box = TrafficBodyBounds(car);
+    RearBoxInterval(road.m + 3, road.m + 9, body, box, lo, hi);
+    return lo > length + 1.0 || hi < -length - 1.0;
+}
+
+// Check the loaded neighbour's actual footprint before reusing a road
+// follower's longitudinal position in a different lane during streaming.
+extern "C" bool __cdecl Traffic_ClearOfLoadingLane(BYTE* other, int lane, double width)
+{
+    BYTE* car = TrafficLoadedCar(other);
+    if (!car || F(int, car, 10924) != 2 || Traffic_HasLiveTrailer(car))
+        return false;
+    LrPos pos;
+    Ai_GetPositionId((DWORD*)&pos, other);
+    Matrix road, body;
+    As_Orient((BYTE*)&road, (int)other, pos);
+    SceneObj_Matrix1(car + 16, nullptr, &body);
+    const TrafficBounds box = TrafficBodyBounds(car);
+    double lo, hi;
+    RearBoxInterval(road.m, road.m + 9, body, box, lo, hi);
+    return hi < lane * width || lo > (lane + 1) * width;
+}
+
+
+extern "C" double __cdecl Traffic_FrontReach(BYTE* player)
+{
+    BYTE* car = TrafficLoadedCar(player);
+    if (!car)
+        return 2.5;
+    const TrafficBounds box = TrafficBodyBounds(car);
+    return box.high[1] - F(float, car, 21044);
+}
+
+// Distance along the road between the follower's front and leader's rear
+// includes their model offsets from the anchors used by Ai_AdvancePlayer.
+extern "C" double __cdecl Traffic_QueueSpacing(BYTE* follower, BYTE* leader, double reference)
+{
+    BYTE* front = TrafficLoadedCar(leader);
+    BYTE* back = TrafficLoadedCar(follower);
+    if (!front || !back)
+        return reference;
+
+    const TrafficBounds leadBox = TrafficBodyBounds(front);
+    const TrafficBounds followBox = TrafficBodyBounds(back);
+    double rear = F(float, front, 21044) - leadBox.low[1];
+    double nose = followBox.high[1] - F(float, back, 21044);
+    BYTE* attached = F(BYTE*, front, 9528);
+    if (attached) {
+        BYTE* trailer = Car_InListFrom16(attached);
+        if (trailer && CallVirt<int>(trailer, 4) == 2) {
+            Matrix tractorPose, trailerPose;
+            SceneObj_Matrix1(front + 16, nullptr, &tractorPose);
+            SceneObj_Matrix1(trailer + 16, nullptr, &trailerPose);
+            const TrafficBounds box = TrafficBodyBounds(trailer);
+            double low, high;
+            RearBoxInterval(tractorPose.m + 3, tractorPose.m + 9, trailerPose, box, low, high);
+            const double trailerRear = F(float, front, 21044) - low;
+            if (trailerRear > rear)
+                rear = trailerRear;
+        }
+    }
+    // A five-metre passenger car used the existing 20 m centre spacing.
+    const double extra = nose + rear - 5.0;
+    return extra > 0 ? reference + extra : reference;
+}
+
+// A forward obstacle scan can miss the flank of a long vehicle already alongside.
+// Check the lateral sweep before steering towards another slot.
+static bool Traffic_BlockedBeside(BYTE* car, const Matrix& self, double shift)
+{
+    const TrafficBounds own = TrafficBodyBounds(car);
+    for (BYTE* it = Obj541970_First(car, nullptr); it;) {
+        BYTE* other = Obj541960_Self(it, nullptr);
+        BYTE* next = F(BYTE*, it, 8);
+        it = next ? next - 4 : nullptr;
+        if (other == car)
+            continue;
+        Matrix pose;
+        SceneObj_Matrix1(other + 16, nullptr, &pose);
+        double left, right, rear, front, bottom, top;
+        const TrafficBounds box = TrafficBodyBounds(other);
+        RearBoxInterval(self.m, self.m + 9, pose, box, left, right);
+        if (shift > 0 ? (right <= own.high[0] || left > own.high[0] + shift + 0.25)
+                      : (left >= own.low[0] || right < own.low[0] + shift - 0.25))
+            continue;
+        RearBoxInterval(self.m + 3, self.m + 9, pose, box, rear, front);
+        if (front < own.low[1] - 2.0 || rear > own.high[1] + 2.0)
+            continue;
+        RearBoxInterval(self.m + 6, self.m + 9, pose, box, bottom, top);
+        if (top >= own.low[2] && bottom <= own.high[2])
+            return true;
+    }
+    return false;
+}
+
+// The slot search may choose the opposing carriageway to pass a stopped
+// queue. Keep braking to the actual bumper until there is room to pull out.
+static double Traffic_SingleLaneSpeed(BYTE* car, const Matrix& self, double speed, int* slot)
+{
+    const TrafficBounds own = TrafficBodyBounds(car);
+    const double grade = self.m[5];
+    const double alongRoad = 3.0 + 9.81 * grade;
+    const double braking = alongRoad > 1.0 ? alongRoad : 1.0;
+    double limit = 30.0;
+    for (BYTE* it = Obj541970_First(car, nullptr); it;) {
+        BYTE* other = Obj541960_Self(it, nullptr);
+        BYTE* next = F(BYTE*, it, 8);
+        it = next ? next - 4 : nullptr;
+        if (other == car || F(int, other, 10924) != 1)
+            continue;
+        Matrix pose;
+        SceneObj_Matrix1(other + 16, nullptr, &pose);
+        double dx = pose.m[9] - self.m[9], dy = pose.m[10] - self.m[10];
+        if (dx*dx + dy*dy > 60.0*60.0 || self.m[3]*pose.m[3] + self.m[4]*pose.m[4] < 0.85)
+            continue;
+        const TrafficBounds box = TrafficBodyBounds(other);
+        double rear, front, left, right, bottom, top;
+        RearBoxInterval(self.m+3, self.m+9, pose, box, rear, front);
+        if (front <= own.high[1] || rear > own.high[1]+40.0)
+            continue;
+        RearBoxInterval(self.m, self.m+9, pose, box, left, right);
+        if (left >= own.high[0] || right <= own.low[0])
+            continue;
+        RearBoxInterval(self.m+6, self.m+9, pose, box, bottom, top);
+        if (top <= own.low[2] || bottom >= own.high[2])
+            continue;
+        const Vec3& v = F(Vec3, other, 432);
+        double lead = v.x*self.m[3] + v.y*self.m[4] + v.z*self.m[5];
+        if (lead < 0)
+            lead = 0;
+        const double gap = rear - own.high[1];
+        // Match the 15 m standstill bumper allowance of the road controller.
+        // A shorter existing gap may still follow a moving leader at its speed.
+        const double free = gap > 15.0 ? gap-15.0 : 0.0;
+        double stopSpeed = x87_sqrt(lead*lead + 2.0*braking*free);
+        double closingSpeed = lead + free / 1.2;
+        if (closingSpeed < stopSpeed)
+            stopSpeed = closingSpeed;
+        if (stopSpeed < limit)
+            limit = stopSpeed;
+        if (*slot < 0 && gap < 15.0 + speed)
+            *slot = 0;
+    }
+    return limit;
+}
+
+static bool Traffic_ReverseBlockedByCar(BYTE* driver, bool starting)
+{
+    BYTE* car = F(BYTE*, driver, 16576);
+    // Backing an articulated rig needs a sweep from the trailer and its hitch angle.
+    BYTE* attached = F(BYTE*, car, 9528);
+    if (attached && Car_InListFrom16(attached)) return false;
+    Matrix self;
+    SceneObj_Matrix1(car + 16, nullptr, &self);
+    const TrafficBounds own = TrafficBodyBounds(car);
+    for (BYTE* it = Obj541970_First(car, nullptr); it;) {
+        BYTE* other = Obj541960_Self(it, nullptr);
+        BYTE* next = F(BYTE*, it, 8);
+        it = next ? next-4 : nullptr;
+        if (other == car) continue;
+        Matrix pose;
+        SceneObj_Matrix1(other + 16, nullptr, &pose);
+        const TrafficBounds box = TrafficBodyBounds(other);
+        double left, right, bottom, top, rear, front;
+        RearBoxInterval(self.m, self.m+9, pose, box, left, right);
+        if (right < own.low[0]-.25 || left > own.high[0]+.25) continue;
+        RearBoxInterval(self.m+6, self.m+9, pose, box, bottom, top);
+        if (top < own.low[2] || bottom > own.high[2]) continue;
+        RearBoxInterval(self.m+3, self.m+9, pose, box, rear, front);
+        if (rear >= own.low[1]) continue;
+        double gap = own.low[1] - front;
+        const float* v = &F(float, car, 20700);
+        const float* w = &F(float, other, 20700);
+        double closing = (w[0]-v[0])*self.m[3] + (w[1]-v[1])*self.m[4] + (w[2]-v[2])*self.m[5];
+        if (closing < 0) closing = 0;
+        // Metres: stand-off, response time (s), and braking at 3 m/s^2.
+        double required = 2.0 + .45*closing + closing*closing/6.0;
+        if (starting && required < 12.0) required = 12.0;
+        if (gap <= required) return true;
+    }
+    return false;
+}
+
 extern "C" {
+
+// Follow a point on the route from the tractor's rear axle. In a bend the
+// trailer cuts inside the tractor's track. Reserve its body width and the
+// approximate low-speed offtracking L^2/(2R) on that side of the lane.
+static bool Traffic_SteerRig(BYTE* driver, LrPos position, double curvature, double* targetSpeed)
+{
+    if (F(int, driver, 16500))
+        return false;
+    BYTE* car = F(BYTE*, driver, 16576);
+    BYTE* trailer = F(BYTE*, car, 21880);
+    BYTE* player = F(BYTE*, car, 20636);
+    const Vec3& frontHub = F(Vec3, driver, 13252);
+    const Vec3& rearHub = F(Vec3, driver, 13276);
+    const double wheelbase = x87_fabs(frontHub.y - rearHub.y);
+    if (wheelbase < 1.0)
+        return false;
+
+    const double lookAhead = 2.0 * wheelbase + 0.6 * F(float, driver, 13100);
+    double remaining = lookAhead;
+    LrPos aim;
+    Lr_Advance(&aim, (int)player, position, &remaining, 0);
+    if (aim.d[0] == (DWORD)-1 || lookAhead - remaining < wheelbase)
+        return false;
+    LrRoom road = {};
+    road.module = &g_lr66d638;
+    road.room = &g_lr66d628;
+    road.m_36 = road.m_40 = -1;
+    As_Room(aim, &road);
+    const double halfRoad = road.width * 0.5;
+    const int lanes = (int)((halfRoad + 1.75) / 3.5);
+    if (lanes <= 0)
+        return false;
+
+    double offset = (F(int, driver, 16476) + 1) * 0.5 * (halfRoad / lanes);
+    const TrafficBounds box = TrafficBodyBounds(trailer);
+    const double length = box.high[1] - box.low[1];
+    const double bodyMargin = (box.high[0] - box.low[0]) * 0.5 + 0.3;
+    const double sweep = 0.5 * curvature * length * length;
+    const double inner = bodyMargin + (sweep > 0 ? sweep : 0);
+    const double outer = halfRoad - bodyMargin + (sweep < 0 ? sweep : 0);
+    if (inner > outer)
+        offset = halfRoad * 0.5;
+    else if (offset > outer)
+        offset = outer;
+    else if (offset < inner)
+        offset = inner;
+
+    Matrix routeFrame;
+    As_Orient((BYTE*)&routeFrame, (int)player, aim);
+    const Matrix& cab = F(Matrix, driver, 16);
+    const double dx = routeFrame.m[9] + routeFrame.m[0] * offset - cab.m[9] - rearHub.y * cab.m[3];
+    const double dy = routeFrame.m[10] + routeFrame.m[1] * offset - cab.m[10] - rearHub.y * cab.m[4];
+    const double lateral = dx * cab.m[0] + dy * cab.m[1];
+    const double forward = dx * cab.m[3] + dy * cab.m[4];
+    if (forward <= wheelbase)
+        return false;
+    Car_SetSteerShown(driver, 0, x87_atan2(-2.0 * wheelbase * lateral, dx * dx + dy * dy));
+    if (x87_fabs(curvature) > 0.001) {
+        // Aim for at most 1.5 m/s² lateral acceleration on this arc.
+        const double limit = x87_sqrt(1.5 / x87_fabs(curvature));
+        if (*targetSpeed > limit)
+            *targetSpeed = limit;
+    }
+    return true;
+}
+
 
 // [$L_4d6510] AI driver s of car +16576: unless it is the player's own car (only its lateral offset measured) or
 // the player stopped (+4 flag: braking), it reads the road ahead (its position moved on by the speed, the offset
 // across it +16568, the heading, the swing), then by its state +16492 (0 parked, 1 driving, 2 reversing out,
 // 3 turning round, 4 nothing) steers, shows the steering and sets the throttle / brake; the mode taken after
-void __fastcall Ai_DriverStep(BYTE* s, void*)
+static const char* Ai_DriverControls(BYTE* s, bool coupled)
 {
     Ad_Trace(&g_ad672acc);
     LrPos pid = {{(DWORD)-1, (DWORD)-1, 0, 0, 0, 0, 0, (DWORD)-1}};
@@ -10552,8 +11507,7 @@ void __fastcall Ai_DriverStep(BYTE* s, void*)
             double r = Road_LateralOffset(pid, m, F(int, F(BYTE*, s, 16576), 20636), F(int, s, 16500), &hw, &v24, &fl);
             g_ad696348 = x87_fabs(r) - (hw + v24);
         }
-        Ad_Finish(s, &g_ad672abc);
-        return;
+        return &g_ad672abc;
     }
     g_ad6962c0 = Ad_Clock();
     if (Ts_Flags(F(int, F(BYTE*, s, 16576), 20636)) & 4)
@@ -10562,8 +11516,7 @@ void __fastcall Ai_DriverStep(BYTE* s, void*)
         F(int, s, 9996) = 0;
         F(int, s, 10012) = 0;
         g_ad6962c4 = Ad_Clock();
-        Ad_Finish(s, &g_ad672a98);
-        return;
+        return &g_ad672a98;
     }
     car = F(BYTE*, s, 16576);
     BYTE* pl = F(BYTE*, car, 20636);
@@ -10589,6 +11542,7 @@ void __fastcall Ai_DriverStep(BYTE* s, void*)
     LrMat look;
     memcpy(&look, Matrix_Multiply(&X, Matrix_Translation(&T, tr), &M), 48);
     LrPos ahead;
+    LrPos bodyPosition = pid;
     Lr_Advance(&ahead, F(int, F(BYTE*, s, 16576), 20636), pid, &kd, 0);
     pid = ahead;
     double hw, v24;
@@ -10598,10 +11552,35 @@ void __fastcall Ai_DriverStep(BYTE* s, void*)
     double v332;
     Vec3 dir = *Ad_Direction(&dir, pid, F(int, s, 16500), &v332);
     int lvl = Fx_LevelForHeight(s, 0, hw);
+    if (coupled) {
+        double remaining;
+        lvl = Traffic_ApproachLane(F(BYTE*, car, 20636), bodyPosition, lvl, &remaining, true);
+    }
     float lat = (float)F(double, s, 16568);
     double sw = Fx_SwingStep(s, 0, lvl * 2, hw, v24, fl, *(int*)&lat);
     if (sw > g_ad64b678 && g_ad64d0c0 > sw && F(int, s, 16504))
         target = sw;
+    BYTE* trafficPlayer = F(BYTE*, car, 20636);
+    bool roadTraffic = trafficPlayer && (int)trafficPlayer != g_as68b990 && Ai_UsesRoadTraffic(trafficPlayer);
+    double followLimit = 30.0;
+    if (roadTraffic && !F(BYTE, trafficPlayer, 496) && !coupled && F(int, s, 16492) == 1 &&
+        !F(int, s, 16500) && hw > 0 && hw < 5.25 && !Traffic_HasLiveTrailer(car)) {
+        followLimit = Traffic_SingleLaneSpeed(car, M, F(float, s, 13100), &F(int, s, 16476));
+    }
+    if (roadTraffic && F(int, s, 16492) == 1 && !F(int, s, 16500) && F(double, s, 16552) > 0) {
+        double bodyWidth, shoulder;
+        int roadFlags;
+        LrMat body;
+        memcpy(&body, &M, sizeof(body));
+        double lateral = -Road_LateralOffset(bodyPosition, body, (int)trafficPlayer, 0, &bodyWidth, &shoulder, &roadFlags);
+        double width = F(double, s, 16552);
+        int lane = (int)(lateral / width);
+        int slot = F(int, s, 16476);
+        if (lateral >= 0 && (lane + 0.5) * width <= bodyWidth && slot != 2 * lane &&
+            Traffic_BlockedBeside(car, M, (slot + 1) * 0.5 * width - lateral)) {
+            F(int, s, 16476) = 2 * lane;
+        }
+    }
     Player_Set884((BYTE*)(F(int, F(BYTE*, s, 16576), 20636)), (int)(F(int, s, 16476) * g_ad64b6e0));
     double turnRate = Ad_TurnRate(pid, 15.0, F(int, F(BYTE*, s, 16576), 20636), F(int, s, 16500));
     double oldLat = F(double, s, 16568);
@@ -10647,9 +11626,12 @@ void __fastcall Ai_DriverStep(BYTE* s, void*)
     else if (!(sa > g_ad64ca48))
         *(unsigned __int64*)&sa = 0xBFEFFF2E48E8A71Eull;
     sa = x87_asin(sa);
-    // a stuck car backs out
-    if (F(float, s, 13100) < g_ad64c40c && F(int, s, 16492) != 2 && !(F(BYTE, s, 16496) & 8) &&
-        F(double, s, 16560) < g_ad64b678 && !(Ai_LookAhead(s, 1) & 8))
+    // A stopped body with its service brake held is waiting deliberately.
+    // Start the recovery timer only after the applied brake is released.
+    const bool holdingBrake = roadTraffic && F(float, s, 10000) >= .99f;
+    if (!holdingBrake && followLimit >= 0.25 && F(float, s, 13100) < g_ad64c40c && F(int, s, 16492) != 2 && !(F(BYTE, s, 16496) & 8) &&
+        F(double, s, 16560) < g_ad64b678 && !(Ai_LookAhead(s, 1) & 8) &&
+        (!roadTraffic || !Traffic_ReverseBlockedByCar(s, true)))
     {
         if (!F(int, s, 16428))
         {
@@ -10723,6 +11705,18 @@ void __fastcall Ai_DriverStep(BYTE* s, void*)
     {
         // backing out
         Ad_Show(s, 0);
+        if (roadTraffic && (F(double, s, 16440) < 0 || Traffic_ReverseBlockedByCar(s, false) || (Ai_LookAhead(s, 1) & 8))) {
+            // Keep braking to a standstill even as falling speed shortens the distance threshold.
+            F(double, s, 16440) = -1;
+            F(float, s, 9996) = 0;
+            F(float, s, 10000) = 1.0f;
+            if (sp < .25f) {
+                F(short, s, 10054) = 100;
+                F(int, s, 16492) = 1;
+                F(int, s, 16428) = 0;
+            }
+            break;
+        }
         double a = 1.0;
         if (F(double, s, 16440) < g_ad64b670)
             a = F(double, s, 16440);
@@ -10738,7 +11732,7 @@ void __fastcall Ai_DriverStep(BYTE* s, void*)
         }
         double left = F(double, s, 16440) - F(double, F(BYTE*, F(BYTE*, s, 16576), 52), 2960);
         F(double, s, 16440) = left;
-        if (left < g_ad64b678 || (Ai_LookAhead(s, 1) & 8))
+        if (left < g_ad64b678 || (!roadTraffic && (Ai_LookAhead(s, 1) & 8)))
         {
             F(short, s, 10054) = 100;
             F(int, s, 16492) = 1;
@@ -10776,15 +11770,40 @@ void __fastcall Ai_DriverStep(BYTE* s, void*)
         }
         if (F(BYTE, s, 16496) & 8)
             Fx_SteerFromSwing(s, 0, 0.0, 0.0, 0.0);
-        else
+        else if (!coupled || !Traffic_SteerRig(s, bodyPosition, turnRate, &target))
             Fx_SteerFromSwing(s, 0, turnRate, F(double, s, 16568), sa);
         Ai_ThrottleBrake(s, 0, pid.d[0], pid.d[1], pid.d[2], pid.d[3], pid.d[4], pid.d[5], pid.d[6], pid.d[7], target,
                          sa, v332);
+        if (followLimit < 30.0 && (sp > followLimit || followLimit < 0.25)) {
+            F(float, s, 9996) = 0;
+            double brake = followLimit < 0.25 ? 1.0 : (sp - followLimit) * 0.5;
+            if (brake > 1.0)
+                brake = 1.0;
+            if (brake > F(float, s, 10000))
+                F(float, s, 10000) = (float)brake;
+        }
         break;
     }
     }
     g_ad6962c4 = Ad_Clock();
-    Ad_Finish(s, &g_ad672a68);
+    return &g_ad672a68;
+}
+
+void __fastcall Ai_DriverStep(BYTE* s, void*)
+{
+    Ad_Trace(Ai_DriverControls(s, false));
+    Body_TakeMode(s, 0);
+    Ad_Trace(&g_ad672aa8);
+}
+
+void __cdecl Traffic_UpdateCoupledDriver(BYTE* car)
+{
+    BYTE* driver = F(BYTE*, car, 20636);
+    if (driver && (int)driver != g_as68b990 && car != F(BYTE*, g_ad6d2078, 616) &&
+        Ai_UsesRoadTraffic(driver)) {
+        Ad_Trace(Ai_DriverControls(F(BYTE*, car, 21600), true));
+        Ad_Trace(&g_ad672aa8);
+    }
 }
 
 } // extern "C"
@@ -10831,6 +11850,9 @@ double __cdecl Ai_CarTargetSpeed(int id)
     if (Ts_Flags(player) & 0x8000000)
         return 0;
     int lvl2 = Fx_LevelForHeight(cab, 0, hw) << 1;
+    double remaining;
+    const int requestedLane = Traffic_ApproachLane((BYTE*)player, pid, lvl2 / 2, &remaining, false);
+    lvl2 = requestedLane * 2;
     double k = F(double, cab, 16552);
     float latf = (float)lat;
     Traffic_SelectLateralSlot((int)car, lvl2, hw, v24, k, fl, pedal, ((int*)&len)[0], ((int*)&len)[1], F(int, cab, 16500), F(int, cab, 16504), &best, (unsigned*)&gflags, (unsigned*)&mask, &lvl2, *(int*)&latf);
@@ -10842,7 +11864,37 @@ double __cdecl Ai_CarTargetSpeed(int id)
             pedal = 9.0;
     }
     double v40 = (lvl2 + 1) * k * g_ad64b6e0 + lat;
-    return Ai_TargetSpeed((BYTE*)player, F(int, cab, 16504), target, 0.0, 1.0, v40, 0, 30.0, pedal);
+    double speed = Ai_TargetSpeed((BYTE*)player, F(int, cab, 16504), target, 0.0, 1.0, v40, 0, 30.0, pedal);
+    const int lane = F(int, player, 884);
+    if (remaining >= 0 && speed > 0) {
+        const TrafficBounds box = TrafficBodyBounds(car);
+        double nose = box.high[1] - F(float, car, 21044);
+        double crossing = -lat - (requestedLane + 0.5) * k;
+        if (crossing > 0.25) {
+            double limit = (remaining - nose) * 1.5 / crossing;
+            // Even a late merge needs forward travel to steer.
+            if (limit < 1.5)
+                limit = 1.5;
+            if (limit < speed)
+                speed = limit;
+        }
+    }
+    // A scripted lane command or a disappearing lane requires a gap before
+    // continuing. An optional lane change can wait while driving straight.
+    if (speed > 0 && lane != requestedLane && lane != 4096 && !(Ts_Flags(player) & 1) &&
+        Ai_UsesRoadTraffic((BYTE*)player) && (remaining >= 0 || (F(DWORD, cab, 16496) & 16) || (lane + 0.5) * k > hw))
+    {
+        double free = Traffic_MergeRoom((BYTE*)player, lane, requestedLane, k, 0.5 * speed, (lane + 1) * k <= hw);
+        // Keep approaching in the old lane while the receiving lane is busy.
+        // Leave room for the nose and for the rate-limited lateral move.
+        if (remaining >= 0) {
+            double approach = remaining - 8.0 - 4.0 * k * (lane - requestedLane);
+            if (approach > free)
+                free = approach < 0.5 * speed ? approach : 0.5 * speed;
+        }
+        speed = 2.0 * free;
+    }
+    return speed;
 }
 
 } // extern "C"
@@ -12098,8 +13150,144 @@ extern "C" {
 // other car near along the road (angle limit 64b840, within 64b728) its place on c's route (from the trajectory,
 // or found between 30 back and ahead on c's road), the lateral offset and the closing speed against a margin of
 // both widths; the nearest blocking one sets *d (its speed) and *res (its distance); the mask
-unsigned __cdecl Traffic_BlockedLateralSlots(BYTE* c, double a52, int rev, int fol, double v, double k, double* d,
-                                   double* res, float a84)
+KING_VAR(double, trafficCentreSpacing, 66c760)
+
+// A slow physical driver can follow an ordinary vehicle that is travelling
+// away along its own approach. Crossing and approaching traffic still use
+// the junction mask, as do neighbours within the pair's queue spacing.
+static bool Traffic_LeaderPullingAway(BYTE* car, BYTE* other, const float* tangent,
+                                      const float* separation, const float* relativeVelocity,
+                                      const float* otherVelocity, double distance, double along)
+{
+    if (along <= trafficCentreSpacing || along * along <= 0.5 * distance * distance)
+        return false;
+    BYTE* driver = F(BYTE*, car, 20636);
+    BYTE* leader = F(BYTE*, other, 20636);
+    if (!driver || !leader || (int)driver == g_as68b990 || (int)leader == g_as68b990 ||
+        !(F(BYTE, driver, 96) & 1) || !Ai_UsesRoadTraffic(driver) || !Ai_UsesRoadTraffic(leader))
+        return false;
+    double forward = 0, speedSq = 0, opening = 0;
+    for (int i = 0; i < 3; ++i) {
+        forward += double(otherVelocity[i]) * tangent[i];
+        speedSq += double(otherVelocity[i]) * otherVelocity[i];
+        opening += double(relativeVelocity[i]) * separation[i];
+    }
+    // At least 1 m/s of increasing separation, with the other vehicle
+    // travelling within 45 degrees of our road direction.
+    return forward > 0 && forward * forward > 0.5 * speedSq && opening > distance &&
+           along > Traffic_QueueSpacing(driver, leader, trafficCentreSpacing);
+}
+
+// The smoothed body channel can report a closing vehicle for seconds
+// after a road follower has stopped. Use its measured road displacement.
+static void Traffic_ObstacleVelocity(BYTE* car, float* velocity, bool seenFromWheels)
+{
+    BYTE* p = F(BYTE*, car, 20636);
+    if (F(int, car, 10924) != 2 || !p || (int)p == g_as68b990 ||
+        F(int, p, 884) == 4096 || F(BYTE, p, 496) || !Ai_UsesRoadTraffic(p))
+        return;
+    const double x = F(double, p, 352), y = F(double, p, 360), z = F(double, p, 368);
+    const double speedSquared = x*x + y*y + z*z;
+    // A road follower can have no wheel-derived velocity even while its
+    // road anchor is moving. A physical driver needs the measured vector
+    // for both its closing speed and its choice of an avoidance slot.
+    if (seenFromWheels && speedSquared < 100.0 * 100.0) {
+        velocity[0] = (float)x;
+        velocity[1] = (float)y;
+        velocity[2] = (float)z;
+        return;
+    }
+    if (speedSquared < 4.0) {
+        const double measured = x87_sqrt(speedSquared);
+        const double filtered = Gm_Len(velocity);
+        // At walking speed, bound the stale closing estimate by a
+        // continuous ceiling which vanishes at a measured standstill.
+        const double ceiling = measured / (1.0 - .5*measured);
+        if (filtered > ceiling) {
+            const double scale = ceiling / filtered;
+            for (int j = 0; j < 3; ++j)
+                velocity[j] = (float)(velocity[j]*scale);
+        }
+    }
+}
+
+// The legacy mask can project an oncoming car on a different approach
+// onto our lane even when the roads are tens of metres apart. At queue
+// speed, ignore it only outside the reach of both bodies over a stop.
+static bool Traffic_ClearSeparateApproach(BYTE* car, BYTE* other,
+                                          const float* relative, const float* heading,
+                                          double distance, const float* ownV, const float* otherV)
+{
+    if (distance < 25 || F(int, car, 10924) != 1 || F(int, other, 10924) != 1 ||
+        Traffic_HasLiveTrailer(car) || Traffic_HasLiveTrailer(other))
+        return false;
+    BYTE* driver = F(BYTE*, car, 20636);
+    BYTE* neighbour = F(BYTE*, other, 20636);
+    if (!driver || !neighbour || (int)driver == g_as68b990 || (int)neighbour == g_as68b990 ||
+        !Ai_UsesRoadTraffic(driver) || !Ai_UsesRoadTraffic(neighbour) ||
+        F(BYTE, driver, 496) || F(BYTE, neighbour, 496) ||
+        F(int, driver, 40) < 0 || F(int, neighbour, 40) < 0 ||
+        F(int, driver, 40) == F(int, neighbour, 40))
+        return false;
+    const double speed = Gm_Len(ownV), approaching = Gm_Len(otherV);
+    if (speed > 5.5 || approaching < 2.0)
+        return false;
+    // Opposing traffic on a laterally separated approach. A crossing
+    // trajectory or an oncoming vehicle in our lane still sets a mask.
+    const double side = fabs(relative[0]*heading[1] - relative[1]*heading[0]);
+    const double dot = (otherV[0]*heading[0] + otherV[1]*heading[1]) / approaching;
+    if (side < 15.0 || dot > -.85)
+        return false;
+    const TrafficBounds own = TrafficBodyBounds(car), nearby = TrafficBodyBounds(other);
+    const double length = (own.high[1] - own.low[1]) + (nearby.high[1] - nearby.low[1]);
+    const double horizon = 1.0 + speed / 3.0;
+    const double reach = length + (speed + approaching)*horizon + 3.0*horizon*horizon;
+    return distance > reach;
+}
+
+// Both road anchors use lateral coordinates measured from the same directed
+// edge. Project each complete body in its own road frame so a bend does not
+// turn longitudinal separation into apparent lateral motion.
+static bool Traffic_RoadBand(BYTE* car, BYTE* driver, int lane, double width,
+                             double& low, double& high)
+{
+    LrPos pos;
+    Ai_GetPositionId((DWORD*)&pos, driver);
+    Matrix road, body;
+    As_Orient((BYTE*)&road, (int)driver, pos);
+    SceneObj_Matrix1(car + 16, nullptr, &body);
+    RearBoxInterval(road.m, road.m + 9, body, TrafficBodyBounds(car), low, high);
+    return low >= lane * width && high <= (lane + 1) * width;
+}
+
+static bool Traffic_SeparateRoadBands(BYTE* car, BYTE* other, double width)
+{
+    if (F(int, car, 10924) != 2 || F(int, other, 10924) != 2 || !(width > 0))
+        return false;
+    BYTE* a = F(BYTE*, car, 20636);
+    BYTE* b = F(BYTE*, other, 20636);
+    if (!a || !b || (int)a == g_as68b990 || (int)b == g_as68b990 ||
+        F(int, a, 40) < 0 || F(int, a, 40) != F(int, b, 40) ||
+        F(int, a, 64) != F(int, b, 64) || !Ai_UsesRoadTraffic(a) || !Ai_UsesRoadTraffic(b))
+        return false;
+    const int lane = F(int, a, 884), otherLane = F(int, b, 884);
+    if (lane < 0 || otherLane < 0 || lane >= 4096 || otherLane >= 4096 ||
+        abs(lane - otherLane) < 2 || Traffic_HasLiveTrailer(car) || Traffic_HasLiveTrailer(other))
+        return false;
+    BYTE* cab = F(BYTE*, other, 21600);
+    if (!cab || F(double, cab, 16552) != width)
+        return false;
+    double left, right, otherLeft, otherRight;
+    if (!Traffic_RoadBand(car, a, lane, width, left, right) ||
+        !Traffic_RoadBand(other, b, otherLane, width, otherLeft, otherRight))
+        return false;
+    // A road follower moves laterally at most 1.5 m/s. Allow one second
+    // of movement by both cars before excluding a forward-speed candidate.
+    return otherLeft - right > 3.0 || left - otherRight > 3.0;
+}
+
+static unsigned BlockedLateralSlots(BYTE* c, double a52, int rev, int fol, double v, double k, double* d,
+                                   double* res, float a84, BYTE* obstacle, unsigned* obstacleMask)
 {
     int me = F(int, c, 20636);
     unsigned mask = 0;
@@ -12111,6 +13299,7 @@ unsigned __cdecl Traffic_BlockedLateralSlots(BYTE* c, double a52, int rev, int f
     float t0[3], D[3];
     Vec3_Normalized((Vec3*)D, (const Vec3*)(Gm_Tangent(t0, pc)));
     float vc[3] = {F(float, c, 20700), F(float, c, 20704), F(float, c, 20708)};
+    Traffic_ObstacleVelocity(c, vc, false);
     if (rev)
         for (int i = 0; i < 3; i++)
             D[i] = -D[i];
@@ -12133,6 +13322,7 @@ unsigned __cdecl Traffic_BlockedLateralSlots(BYTE* c, double a52, int rev, int f
                 if (x87_fabs(R[2]) / dist > g_gm64b840 || dist > g_gm64b728)
                     break;
                 float vo[3] = {F(float, o, 20700), F(float, o, 20704), F(float, o, 20708)};
+                Traffic_ObstacleVelocity(o, vo, F(int, c, 10924) == 1);
                 float VR[3] = {(float)((double)vo[0] - vc[0]), (float)((double)vo[1] - vc[1]),
                                (float)((double)vo[2] - vc[2])};
                 double vr = Gm_Len(VR);
@@ -12195,7 +13385,8 @@ unsigned __cdecl Traffic_BlockedLateralSlots(BYTE* c, double a52, int rev, int f
                 {
                     double sp = Gm_Len(vo);
                     double rd = (double)R[0] * D[0] + (double)D[2] * R[2] + (double)R[1] * D[1];
-                    if (sp > g_gm64b6d0 && dist < best && dist > wsum && rd > 0.0)
+                    if (sp > g_gm64b6d0 && dist < best && dist > wsum && rd > 0.0 &&
+                        (rev || !Traffic_SeparateRoadBands(c, o, k)))
                     {
                         best = dist;
                         if (dist < thr)
@@ -12215,7 +13406,12 @@ unsigned __cdecl Traffic_BlockedLateralSlots(BYTE* c, double a52, int rev, int f
                 double rd = (double)R[0] * D[0] + (double)D[2] * R[2] + (double)R[1] * D[1];
                 if (rd < m)
                     break;
+                if (!rev && Traffic_ClearSeparateApproach(c, o, R, D, dist, vc, vo))
+                    break;
                 if (vr > g_gm64b670 && a52 > g_gm64b788)
+                    break;
+                if (!rev && a52 <= g_gm64b788 && vr > g_gm64b670 &&
+                    Traffic_LeaderPullingAway(c, o, D, R, VR, vo, dist, rd))
                     break;
                 if (a84 > g_gm64c264 || (a52 < g_gm64b788 && Gm_Len(vo) > g_gm64d2f8))
                     thr += g_gm64b938;
@@ -12240,8 +13436,9 @@ unsigned __cdecl Traffic_BlockedLateralSlots(BYTE* c, double a52, int rev, int f
                     hi_g = 8;
                 if (lo_g < 0)
                     lo_g = 0;
+                unsigned& occupied = obstacleMask && o == obstacle ? *obstacleMask : mask;
                 for (int g = lo_g; g <= hi_g; g++)
-                    mask |= 1u << g;
+                    occupied |= 1u << g;
             } while (0);
         BYTE* nx = F(BYTE*, it, 8);
         if (!nx)
@@ -12249,6 +13446,39 @@ unsigned __cdecl Traffic_BlockedLateralSlots(BYTE* c, double a52, int rev, int f
         it = nx - 4;
     }
     return mask;
+}
+
+unsigned __cdecl Traffic_BlockedLateralSlots(BYTE* car, double speed, int reverse, int follow, double halfWidth,
+                                            double laneWidth, double* suggested, double* distance, float offset)
+{
+    return BlockedLateralSlots(car, speed, reverse, follow, halfWidth, laneWidth, suggested, distance, offset, nullptr, nullptr);
+}
+
+// Check whether this particular merging body occupies the waiting driver's forward corridor.
+// Keep yielding if any other vehicle also blocks the receiving lane.
+bool __cdecl Traffic_IsSoleLaneBlocker(BYTE* merger, BYTE* receiver, int lane)
+{
+    BYTE* car = TrafficLoadedCar(receiver);
+    BYTE* obstacle = TrafficLoadedCar(merger);
+    if (!car || !obstacle)
+        return false;
+    BYTE* cab = F(BYTE*, car, 21600);
+    if (!cab || F(double, cab, 16552) <= 0)
+        return false;
+    Matrix world;
+    LrMat pose;
+    memcpy(&pose, SceneObj_Matrix1(car + 16, nullptr, &world), sizeof(pose));
+    LrPos pos;
+    Ts_PositionId(&pos, (int)receiver);
+    double halfWidth, shoulder;
+    int flags;
+    double offset = Road_LateralOffset(pos, pose, (int)receiver, 0, &halfWidth, &shoulder, &flags);
+    double suggested = -1.5, distance = 1000.0;
+    unsigned mergerMask = 0;
+    unsigned others = BlockedLateralSlots(car, Vec3_Length(&F(Vec3, car, 20700)), F(int, cab, 16500),
+        F(int, cab, 16504), halfWidth, F(double, cab, 16552), &suggested, &distance, (float)offset, obstacle, &mergerMask);
+    const int slot = 2 * lane + 4;
+    return !LateralSlotIsFree(mergerMask, slot) && LateralSlotIsFree(others, slot);
 }
 
 } // extern "C"
@@ -13031,7 +14261,7 @@ int __cdecl Media_AiEvent(BYTE* it, int kind, BYTE* data)
             return 0;
         ev_6f3480 = (int)F(double, data, 48);
         ev_6f3484 = (int)F(double, data, 56);
-        int v = (int)(ev_hundred64b6a0 - F(double, data, 40) * ev_hundred64b6a0);
+        int v = (int)(F(double, data, 40) * ev_hundred64b6a0);
         Notice_Show(5, (const char*)0, 0, v);
         return 0;
     }

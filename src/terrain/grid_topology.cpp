@@ -364,15 +364,43 @@ extern "C" int __fastcall GridMesh_Frame(BYTE* s,void*)
 
 extern "C" void FUN_6072b0(); KING_ALIAS("_FUN_6072b0", "_Grid_DeepestLevel")    // the deepest level allowed
 extern "C" DWORD __fastcall MarineQueue_SetDeferredPriority(BYTE* self,void*,BYTE* node,DWORD priority);
+extern "C" void* __cdecl malloc(size_t n);
+extern "C" void __cdecl free(void*);
+
+// A priority update can move its node into the other ring and merge both
+// rings. Take the traversal order before changing the first priority.
+static size_t GridMesh_CollectNodes(BYTE* const* heads, BYTE** output, size_t capacity)
+{
+    size_t count = 0;
+    for (int ring = 0; ring < 2; ++ring) {
+        BYTE* node = heads[ring];
+        if (!node) continue;
+        do {
+            if (count < capacity) output[count] = node;
+            ++count;
+            node = F(BYTE*, node, 4) - 4;
+        } while (node != heads[ring]);
+    }
+    return count;
+}
 
 // [FUN_60c6b0] re-prioritises the grid's nodes for up to a second, then refines while the output wants more points
 extern "C" void __fastcall GridMesh_Reprioritise(BYTE* s,void*)
 {
     BYTE** lists=F(BYTE**,s,36);
+    constexpr size_t localCapacity = 32;
+    BYTE* nearby[localCapacity];
+    BYTE** nodes = nearby;
+    const size_t count = GridMesh_CollectNodes(lists, nearby, localCapacity);
+    if (count > localCapacity) {
+        nodes = static_cast<BYTE**>(malloc(count * sizeof *nodes));
+        if (nodes) GridMesh_CollectNodes(lists, nodes, count);
+    }
     F(BYTE*,s,52)=lists[0]?lists[0]:lists[1];
     DWORD t0=timeGetTime();
-    do {
-        BYTE* rec=F(BYTE*,s,52)+12;
+    for (size_t index = 0; nodes && index < count; ++index) {
+        BYTE* cur = nodes[index];
+        BYTE* rec=cur+12;
         BYTE* cam=F(BYTE*,s,4);
         float prio=0.0f;
         if(F(unsigned,rec,24)<CallThis<unsigned>(FUN_6072b0,cam)) {
@@ -396,25 +424,15 @@ extern "C" void __fastcall GridMesh_Reprioritise(BYTE* s,void*)
                 else prio=(float)((double)F(float,rec,20)/d);
             }
         }
-        lists=F(BYTE**,s,36);
-        BYTE* cur=F(BYTE*,s,52);
-        BYTE* next;
-        if(lists[0]&&(cur?cur+4:0)==F(BYTE*,lists[0],8))
-            next=lists[1];
-        else if(lists[1]&&(cur?cur+4:0)==F(BYTE*,lists[1],8))
-            next=0;
-        else {
-            next=F(BYTE*,cur,4);
-            if(next) next-=4;
-        }
         MarineQueue_SetDeferredPriority((BYTE*)lists,0,cur,*(DWORD*)&prio);
-        F(BYTE*,s,52)=next;
-    } while(timeGetTime()-t0<1000&&F(BYTE*,s,52));
-    while((unsigned)F(WORD,s,42)<CallVirt<unsigned>(F(BYTE*,s,4),4))
+        F(BYTE*,s,52)=index + 1 < count ? nodes[index + 1] : nullptr;
+        if (timeGetTime() - t0 >= 1000) break;
+    }
+    if (nodes != nearby) free(nodes);
+    while((lists[0] || lists[1]) && (unsigned)F(WORD,s,42)<CallVirt<unsigned>(F(BYTE*,s,4),4))
         Grid_ForceSplit((BYTE*)(F(DWORD,MarineQueue_TopDeferredNode(F(BYTE*,s,36),0),40)), s);
 }
 
-extern "C" void* __cdecl malloc(size_t n);
 extern "C" void __fastcall GridTask_Free(BYTE* self, void*);
 KING_VAR(TopologyLabel, g_grdFile, 685a9c)
 

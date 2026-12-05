@@ -2,7 +2,16 @@
 // puddles, ambient light) and scene nodes with a frame (+48) or a
 // position (+52).
 
+#include <math.h>
 #include "car.h"
+extern bool experimentalNightLighting;
+extern float nightAmbientScale;
+extern bool adaptiveTownAmbient;
+extern double SettlementDistanceSquared(float x, float y);
+KING_VAR(BYTE*, townWeatherGame, 6d2078)
+static float nightColors[8][2][3];
+static float appliedNightScale;
+extern bool extendedSceneryDistance;
 #include "vecmath.h"
 #include "x87.h"
 
@@ -1222,7 +1231,15 @@ void __cdecl Weather_LoadSettings(const char* ini)
         sprintf(sect, "WEATHER%d", k + 1);
         for (int i = 0; i < (int)(sizeof(s_weatherColors) / sizeof(s_weatherColors[0])); i++) {
             GetPrivateProfileStringA(sect, s_weatherColors[i].key, "0 0 0", buf, 70, ini);
-            Color_Parse((float*)(s_weatherColors[i].to + k * 96), buf);
+            float* rgb = (float*)(s_weatherColors[i].to + k * 96);
+            Color_Parse(rgb, buf);
+            if (experimentalNightLighting &&
+                (s_weatherColors[i].to == &g_w6fa450 || s_weatherColors[i].to == &g_w6fa480))
+            {
+                memcpy(nightColors[k][s_weatherColors[i].to == &g_w6fa480], rgb, sizeof(float)*3);
+                for (int channel = 0; channel < 3; ++channel) rgb[channel] *= nightAmbientScale;
+                appliedNightScale = nightAmbientScale;
+            }
         }
         for (int i = 0; i < (int)(sizeof(s_weatherDoubles) / sizeof(s_weatherDoubles[0])); i++) {
             DWORD bits[2] = {0, s_weatherDoubles[i].hi};
@@ -1657,7 +1674,6 @@ void __fastcall Weather_Daylight(BYTE* s)
         for (int c = 0; c < 6; c++)
             if (int id = F(int, r, 156 + c * 4))
                 F(int, F(BYTE*, r, 76), id * 124 + 40) = 4;
-        Objects_Find((const char*)s_dlRoadMat);
         for (int j = 0; j < F(int, r, 72); j++) {
             BYTE* m = F(BYTE*, r, 76) + j * 124;
             if (strcmp((const char*)m, (const char*)s_dlRoadMat) || !m || !F(BYTE*, m, 76))
@@ -2004,6 +2020,27 @@ void __fastcall Weather_ApplySky(BYTE* s, void*)
     }
     float r = 0, g = 0, b = 0;
     float x = (float)F(double, s, 32), y = (float)F(double, s, 72), t = (float)F(double, s, 64);
+    if (experimentalNightLighting && adaptiveTownAmbient && nightAmbientScale < .65f) {
+        float scale = nightAmbientScale;
+        BYTE* truck = townWeatherGame ? F(BYTE*, townWeatherGame, 616) : nullptr;
+        if (truck) {
+            const float* pos = (const float*)(truck + 516) + 9;
+            const double dist2 = SettlementDistanceSquared(pos[0], pos[1]);
+            if (dist2 < 700.*700.) {
+                float u = dist2 <= 180.*180. ? 1.f : float((700. - sqrt(dist2))/520.);
+                scale += (.65f - scale)*u*u*(3.f - 2.f*u);
+            }
+        }
+        if (scale != appliedNightScale) {
+            for (int k = 0; k < 8; ++k) {
+                for (int mode = 0; mode < 2; ++mode) {
+                    float* dst = (float*)((mode ? &g_w6fa480 : &g_w6fa450) + k*96);
+                    for (int j = 0; j < 3; ++j) dst[j] = scale*nightColors[k][mode][j];
+                }
+            }
+            appliedNightScale = scale;
+        }
+    }
     Sky_MixColor(x, y, t, &r, &g, &b, (BYTE*)g_wa7022a0, 0);
     Sky_MixColor(x, y, t, &F(float, s, 520), &F(float, s, 524), &F(float, s, 528), (BYTE*)g_wa6fa450, 0);
     if ((F(BYTE, F(BYTE*, s, 504), 72) & 2) && !((int)(F(double, F(BYTE*, s, 80), 2968) * g_wa64b6d0) % 2))
@@ -2019,6 +2056,8 @@ void __fastcall Weather_ApplySky(BYTE* s, void*)
     F(double, W, 16) = Weather_MixValue(y, t, (BYTE*)g_wa6fc9b8);
     F(double, W, 24) = Weather_MixValue(y, t, (BYTE*)g_wa6fca58);
     F(double, W, 32) = Weather_MixValue(y, t, (BYTE*)g_wa6fd75c) * F(double, W, 16);
+    if (extendedSceneryDistance)
+        F(double, W, 32) *= 2.;
     BYTE* L = F(BYTE*, s, 480);
     if (L)
     {
@@ -2305,7 +2344,7 @@ KING_VAR(double, g_wf6516b0, 6516b0)
 KING_VAR(double, g_wf64b7a8, 64b7a8)
 KING_VAR(double, g_wf6516a8, 6516a8)
 KING_VAR(double, g_wf6516a0, 6516a0)
-KING_VAR(float, g_wf64caa0, 64caa0)
+KING_VAR(double, g_wf64caa0, 64caa0)
 KING_VAR(float, g_wf64d2f8, 64d2f8)
 KING_VAR(double, g_wf64b840, 64b840)
 KING_VAR(double, g_wf651698, 651698)
@@ -2420,7 +2459,7 @@ void __fastcall Weather_Frame(BYTE* s, void*)
         Matrix r;
         Frame_Apply((BYTE*)(F(int, s, 144)), 0, Matrix_RotationY(&r, (float)(F(double, s, 56) * g_wf6516b8 - g_wf6516b0)));
     }
-    // the lamps by the dark, flickering every third half second
+    // Brighten the lamps for the first two seconds of each six-second cycle.
     double dark = F(double, s, 56);
     int third = (int)(F(double, F(BYTE*, s, 80), 2968) * g_wf64b6e0) % 3 == 0;
     if (dark > g_wf64b7a8)

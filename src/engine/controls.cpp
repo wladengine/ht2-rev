@@ -7,6 +7,7 @@
 // +4 (previous) and +8 (next); [FUN_5d3080] returns the next one.
 
 #include "king.h"
+#include "company_panel.h"
 #include <math.h>
 
 #define F(type, p, off) (*(type*)((BYTE*)(p) + (off)))
@@ -1300,6 +1301,8 @@ void __fastcall ScrollBar_Layout(BYTE* s, void*, short range, short* at, int a3,
 
 KING_VAR(int, g_sd702f34, 702f34)
 KING_VAR(int, g_sd702f2c, 702f2c)
+KING_VAR(int, scrollMouseY, 702f38)
+KING_VAR(int, scrollCaptureY, 702f30)
 extern "C" void FUN_5b7ce0(); KING_ALIAS("_FUN_5b7ce0", "_Surface_HLine")
 extern "C" void FUN_5bd590(); KING_ALIAS("_FUN_5bd590", "_Gui_Reset702f24")
 extern "C" int __fastcall Ctl_DrawAll(BYTE* self, void*, int a, int x, int y, int focus);
@@ -1333,9 +1336,15 @@ int __fastcall ScrollBar_Draw(BYTE* s, void*, BYTE* surf, int x, int y, int acti
     if (F(int, s, 324) == 3 || F(int, s, 324) == 4) {
         BYTE* t = Node_Next(F(BYTE*, s, 288), 0);
         int at = g_sd702f34 - F(int, s, 44) - g_sd702f2c;
-        if (at < F(int, t, 44))
+        int first=F(int,t,44), last=first+4;
+        if (company_panel::drawing && F(int,s,328)!=1) {
+            at=scrollMouseY-F(int,s,48)-scrollCaptureY;
+            first=F(int,t,48);
+            last=F(int,t,56);
+        }
+        if (at < first)
             F(int, s, 324) = 4;
-        else if (at > F(int, t, 44) + 4)
+        else if (at > last)
             F(int, s, 324) = 3;
         else {
             F(int, s, 324) = -1;

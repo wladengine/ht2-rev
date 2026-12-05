@@ -3,6 +3,7 @@
 
 #include "king.h"
 #include "x87.h"
+#include "rival_shift.h"
 
 // Engine and gearbox data of a vehicle type, one record per type
 // [$L_6978c8]. The names are read from the formulas that use the fields.
@@ -45,6 +46,7 @@ double __cdecl Car_EngineTorque(float rpm, float torqueRpm, float maxTorque, flo
 double __cdecl Car_ThrottleTorque(int type, float full, float idle, float throttle);
 double __cdecl Car_WheelForce(int type, float torque, int gear);
 double __cdecl Car_Resistance(int type, float speed, float load);
+double __cdecl Car_RivalRoadStep(int type, double totalMass, double speed, double grade, double dt, double request);
 float __cdecl Car_TopSpeedInGear(int type, int gear, float load, float* rpm);
 float __cdecl Car_BestGear(int type, float load, int* gear, float* rpm);
 float __cdecl Car_CruiseGear(int type, float load, int* gear, float* rpm, float* throttle);

@@ -65,8 +65,12 @@ static void PutMouse(UINT msg, POINT point)
 
 extern "C" {
 
-void __fastcall CMainWnd_OnSysKeyDown(void*, void*, UINT nChar, UINT, UINT) // [$L_5acb30]
+void __fastcall CMainWnd_OnSysKeyDown(void*, void*, UINT nChar, UINT, UINT flags) // [$L_5acb30]
 {
+    if (nChar == VK_F4 && (flags & KF_ALTDOWN)) {
+        if (!(flags & KF_REPEAT)) PostMessageW(g_hWnd, WM_SYSCOMMAND, SC_CLOSE, 0);
+        return;
+    }
     PutKey(WM_SYSKEYDOWN, nChar);
 }
 

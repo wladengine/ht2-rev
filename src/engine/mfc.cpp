@@ -1328,7 +1328,25 @@ extern "C" LRESULT __stdcall Afx_CallWndProc(BYTE* wnd, HWND h, UINT msg, WPARAM
 }
 
 // [$L_633e0e] AfxWndProc: the window procedure of all MFC windows
+extern "C" bool CampaignRankingScroll(HWND, UINT, WPARAM, LPARAM);
 extern "C" LRESULT __stdcall Afx_WndProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
+    if (h==g_hWnd && (msg==WM_MOUSEWHEEL || msg==WM_KEYDOWN || msg==WM_LBUTTONDOWN ||
+        msg==WM_LBUTTONDBLCLK || msg==WM_LBUTTONUP || msg==WM_MOUSEMOVE ||
+        msg==WM_CAPTURECHANGED || msg==WM_CANCELMODE || msg==WM_KILLFOCUS) &&
+        CampaignRankingScroll(h,msg,w,l)) return 0;
+    // SC_CLOSE represents a user request. Programmatic WM_CLOSE and session
+    // termination keep their original handling, including the menu exit path.
+    if (h == g_hWnd && msg == WM_SYSCOMMAND && (w & 0xfff0) == SC_CLOSE) {
+        static bool asking;
+        if (!asking) {
+            asking = true;
+            int answer = MessageBoxW(h, L"\u0412\u044b\u0439\u0442\u0438 \u0438\u0437 \u0438\u0433\u0440\u044b?",
+                                     L"Hard Truck 2", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
+            if (answer == IDYES) PostMessageW(h, WM_CLOSE, 0, 0);
+            asking = false;
+        }
+        return 0;
+    }
     if (msg == 0x360) return 1;                                 // WM_QUERYAFXWNDPROC
     return Afx_CallWndProc(Wnd_FromHandlePermanent(h), h, msg, w, l);
 }

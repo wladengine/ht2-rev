@@ -1,3 +1,12 @@
+extern bool sharedMineCliff, preparedMineTiles, refineMineSurface;
+#include "mine_tiles.h"
+mine_tiles::Cliff mine_tiles::cliff;
+mine_tiles::Shore mine_tiles::shore;
+mine_tiles::Dune mine_tiles::dune;
+bool roundMineRide=false;
+bool fixedMineRoute=false;
+mine_tiles::Route mine_tiles::route;
+#include "../portable/mine_toes.h"
 // terrain.cpp - terrain.cpp of the terrain library, rewritten from
 // king.masm: detail levels from the view distance, the height tables of the
 // 3x3 tiles (257x257 samples of 16 bytes), the visible-area test, the
@@ -5,6 +14,7 @@
 
 #include "king.h"
 #include "terrain_view.h"
+#include "../portable/terrain_height.h"
 #include "x87.h"
 
 #define F(type, p, off) (*(type*)((BYTE*)(p) + (off)))
@@ -407,19 +417,64 @@ void __fastcall Terrain6199a0_CreateTrees(BYTE* self, void*)
 // ---------------------------------------------------------------------------
 // x87 functions of the unit: height tables and vector copies
 
+#include "../portable/terrain_smoothing.h"
+
+bool smoothMineTerrain = false;
+bool fineMineContacts = false;
+bool roundMineToes = false;
+unsigned mineTileGeneration = 0;
+static ht2::MineToes mineToes;
+bool softenMineFolds = false;
+
 extern "C" void __cdecl rewind(FILE* f);
 extern "C" int __cdecl File_ReadShort(FILE* f);
 
 // [FUN_613a80] (tdata.cpp) reads 257x257 16-bit heights into the floats at a 16-byte stride
-extern "C" int __fastcall Tile_ReadHeights(BYTE* self,void*,FILE* f)
+static int ReadHeightTile(BYTE* self, FILE* f, bool protectCliff)
 {
     if(!f) return 0;
     rewind(f);
-    static WORD raw[257*257];
-    for(int i=0;i<257*257;i++) raw[i]=(WORD)File_ReadShort(f);
-    for(int i=0;i<257*257;i++)
-        F(float,self,i*16)=(float)((((double)raw[i]*1.5259021893143654e-05f-0.5f)*100.0f)+474.8999938964844f);
+    constexpr int tileSide = 257;
+    constexpr int heightRecordSize = 16;
+    constexpr float rawHeightScale = 1.5259021893143654e-05f;
+    constexpr float heightSpan = 100.0f;
+    constexpr float heightDatum = 474.8999938964844f;
+    static WORD raw[tileSide*tileSide];
+    for (int i=0; i<tileSide*tileSide; ++i)
+        raw[i] = (WORD)File_ReadShort(f);
+    for (int i=0; i<tileSide*tileSide; ++i) {
+        WORD height = raw[i];
+        if (softenMineFolds)
+            height = ht2::softenedMineFoldHeight(raw, i);
+        else if (smoothMineTerrain)
+            height = ht2::smoothedMineHeight(raw, i);
+        height = ht2::preserveMineSteepEdges(raw, i, height);
+        F(float, self, i*heightRecordSize) = (float)((((double)height*rawHeightScale-0.5f)*heightSpan)+heightDatum);
+    }
+    if (protectCliff) {
+        // Foot of the warehouse cliff on the southeastern Almazny tile. Its local
+        // X starts at world grid column 514. Use world indices for the diagonal.
+        // Leave the sand south of row 32 and the perimeter samples untouched.
+        for (unsigned x = 629; x < 644; ++x) {
+            for (unsigned y = 33; y < 40; ++y) {
+                const unsigned cx = x & ~3u, cy = y & ~3u;
+                const double coarse = ht2::physics::terrainCellHeight(
+                    cx, cy, cx+4, cy+4, (x-cx)*0.25, (y-cy)*0.25f,
+                    [](unsigned ix, unsigned iy) { return float(raw[(ix-514)*257+iy]); });
+                const unsigned i = (x-514)*257+y;
+                const float floor = (float)(((coarse*rawHeightScale-0.5f)*heightSpan)+heightDatum);
+                float& fine = F(float, self, i*heightRecordSize);
+                if (floor > fine)
+                    fine = floor;
+            }
+        }
+    }
     return 1;
+}
+
+extern "C" int __fastcall Tile_ReadHeights(BYTE* self, void*, FILE* f)
+{
+    return ReadHeightTile(self, f, false);
 }
 
 struct Vec3T { float x,y,z; };
@@ -941,7 +996,7 @@ void __fastcall TerrainView_Place(BYTE* s, void*, const float* pos, const float*
 
 // === a moving sphere against the ground (FUN_6157a0)
 
-extern "C" void Tg_Height(); KING_ALIAS("_Tg_Height", "@Grid_HeightAt@12")
+extern "C" double __fastcall Grid_HeightAt(BYTE* s, void*, const float* p);
 extern "C" Vec3* __fastcall Vec3_SetThis(Vec3* self, void*, float x, float y, float z);
 extern "C" double __cdecl Vec3_LengthSq(const Vec3* v);
 extern "C" void Tg_DivBy(); KING_ALIAS("_Tg_DivBy", "_Vec3_DivBy")
@@ -959,11 +1014,6 @@ KING_VAR(float, g_tg64c264, 64c264)
 KING_VAR(double, g_tg653300, 653300)
 KING_VAR(double, g_tg64b930, 64b930)
 
-static float Tg_At(BYTE* s, const Vec3* p)
-{
-    return CallThis<float>(Tg_Height, F(BYTE*, F(BYTE*, s, 0), 4), p);
-}
-
 extern "C" {
 
 // [FUN_6157a0] whether a sphere of radius r moving from a to b meets the ground plane fitted through the heights
@@ -974,18 +1024,21 @@ int __fastcall Ground_SweepSphere(BYTE* s, void*, const float* a, const float* b
     Vec3 A = {a[0], a[1], a[2]}, B = {b[0], b[1], b[2]}, sum, M;
     Vec3_SetThis(&sum, 0, B.x + A.x, B.y + A.y, B.z + A.z);
     Vec3_SetThis(&M, 0, sum.x * g_tg64c258, sum.y * g_tg64c258, sum.z * g_tg64c258);
-    float ha = Tg_At(s, &A);
-    float hb = Tg_At(s, &B);
-    M.z = (hb + ha) * g_tg64c258;
+    BYTE* grid = F(BYTE*, F(BYTE*, s, 0), 4);
+    // The first endpoint is stored before sampling the second. The second
+    // height retains its precision through the midpoint calculation.
+    float ha = (float)Grid_HeightAt(grid, nullptr, &A.x);
+    double hb = Grid_HeightAt(grid, nullptr, &B.x);
+    M.z = (float)((hb + ha) * g_tg64c258);
     Vec3 p1, p2, p3, p4;
     Vec3_SetThis(&p1, 0, M.x - g_tg728820, M.y - g_tg728824, M.z - g_tg728828);
     Vec3_SetThis(&p2, 0, g_tg728810 + M.x, M.y + g_tg728814, g_tg728818 + M.z);
     Vec3_SetThis(&p3, 0, g_tg728820 + M.x, M.y + g_tg728824, g_tg728828 + M.z);
     Vec3_SetThis(&p4, 0, M.x - g_tg728810, M.y - g_tg728814, M.z - g_tg728818);
-    p1.z = Tg_At(s, &p1);
-    p2.z = Tg_At(s, &p2);
-    p3.z = Tg_At(s, &p3);
-    p4.z = Tg_At(s, &p4);
+    p1.z = (float)Grid_HeightAt(grid, nullptr, &p1.x);
+    p2.z = (float)Grid_HeightAt(grid, nullptr, &p2.x);
+    p3.z = (float)Grid_HeightAt(grid, nullptr, &p3.x);
+    p4.z = (float)Grid_HeightAt(grid, nullptr, &p4.x);
     Vec3 e1, e2;
     Vec3_SetThis(&e1, 0, p1.x - p3.x, p1.y - p3.y, p1.z - p3.z);
     Vec3_SetThis(&e2, 0, p2.x - p4.x, p2.y - p4.y, p2.z - p4.z);
@@ -1070,10 +1123,50 @@ int __fastcall Terrain_ReadTiles(BYTE* s, void*, FILE** f, int n)
         return Tn_Fail(59);
     if (!Tile_ReadHeights(F(BYTE*, s, 0), 0, f[0]))
         return Tn_Fail(64);
-    if (!Tile_ReadHeights(F(BYTE*, s, 4), 0, f[1]))
+    mine_tiles::route.active=false;
+    mine_tiles::dune.active=false;
+    mine_tiles::shore.active=false;
+    mine_tiles::cliff.active=false;
+    ++mineTileGeneration;
+    mineToes.clear();
+    const bool protectCliff = fineMineContacts && g_pWnd6cec6c && !g_pWnd6cec6c->m_1316;
+    if (!ReadHeightTile(F(BYTE*, s, 4), f[1], protectCliff))
         return Tn_Fail(69);
     if (!Tile_ReadHeights(F(BYTE*, s, 8), 0, f[2]))
         return Tn_Fail(74);
+    if (protectCliff && roundMineToes)
+        mineToes.prepare([s](int x,int y){return Tn_HeightAt(s,x,y);});
+    if(sharedMineCliff && protectCliff && preparedMineTiles && refineMineSurface &&
+       roundMineToes && !smoothMineTerrain && !softenMineFolds){
+        mine_tiles::Store source;
+        source.reset();
+        auto& patch=mine_tiles::cliff;
+        for(int n=0;n<2 && source.ready;++n){
+            auto t=source.get(12+n,15);
+            if(!t)break;
+            patch.tiles[n]=*t;
+            for(auto& p:patch.tiles[n].xyz){
+                double x=384+32*n+p[0]/3.90625,y=480+p[1]/3.90625;
+                unsigned i=unsigned(x)&~3u,j=unsigned(y)&~3u;
+                double floor=ht2::physics::terrainCellHeight(i,j,i+4,j+4,
+                    (x-i)*.25,float((y-j)*.25),[s](unsigned a,unsigned b){return Tn_HeightAt(s,a,b);});
+                if(floor>p[2])p[2]+=float((floor-p[2])*patch.weight(x,y));
+            }
+            patch.active=n==1;
+        }
+    }
+    if(fixedMineRoute && protectCliff && preparedMineTiles && refineMineSurface &&
+       roundMineToes && !smoothMineTerrain && !softenMineFolds)
+        mine_tiles::route.prepare();
+    if(mine_tiles::cliff.active)mine_tiles::shore.prepare();
+    if(mine_tiles::cliff.active && roundMineRide){
+        auto at=[s](unsigned i,unsigned j){return Tn_HeightAt(s,i,j);};
+        mine_tiles::dune.prepare([&](double x,double y){
+            unsigned i=unsigned(x),j=unsigned(y);
+            return ht2::physics::terrainCellHeight(i,j,i+1,j+1,x-i,float(y-j),at)
+                   +mineToes.correction(float(x),float(y),at);
+        });
+    }
     for (int i = 0; i < 771; i++) {
         float fi = (float)i;
         float xm = (fi - g_tn64c250) * g_tn653234, xp = (fi + g_tn64c250) * g_tn653234, x = fi * g_tn653234;
@@ -1299,6 +1392,8 @@ extern "C" void __fastcall Patch_AddPlantFromVectors(BYTE* patch, void*, const f
     Patch_AddPlant(patch, 0, &point, &axis, size, brightness, type);
 }
 
+bool extendedSceneryDistance = false;
+
 extern "C" {
 
 // [FUN_619c20] terrain s's plants around the camera (s +4): the grass lattice (cells +56 / +60, counts +48 / +52)
@@ -1360,87 +1455,99 @@ void __fastcall Terrain_PlacePlants(BYTE* s, void*, BYTE** l)
     }
     F(int, s, 48) = 0;
     T = F(BYTE*, s, 0);
-    for (int i = 0, ix = ix0; i < F(int, F(BYTE*, s, 0), 64); i++, ix++)
-        for (int j = 0, iy = iy0; j < F(int, F(BYTE*, s, 0), 68); j++, iy++)
+    const int nx=F(int,T,64), ny=F(int,T,68);
+    auto placeTree = [&](int ix, int iy, bool distant) {
+        if (!Tg_Point(s, ix, iy, 16, g_tg6532c0, g_tg6532c4, pos, noise, &scale, &kind))
+            return;
+        if (!Terrain_InView(F(BYTE*, s, 0), 0, pos))
+            return;
+        float h = (float)Terrain_HeightAt((BYTE**)F(BYTE*, s, 0), 0, pos[0], pos[1]);
+        pos[2] = h;
+        if (!(h > g_tg6532c8))
+            return;
+        Vec3 n;
+        Terrain_NormalAt((BYTE**)F(BYTE*, s, 0), 0, pos[0], pos[1], &n);
+        BYTE* list;
+        float size;
+        int type;
+        if (n.x < g_tg64c260 && n.y < g_tg64c260)
         {
-            if (!Tg_Point(s, ix, iy, 16, g_tg6532c0, g_tg6532c4, pos, noise, &scale, &kind))
-                continue;
-            if (!Terrain_InView(F(BYTE*, s, 0), 0, pos))
-                continue;
-            float h = (float)Terrain_HeightAt((BYTE**)F(BYTE*, s, 0), 0, pos[0], pos[1]);
-            pos[2] = h;
-            if (!(h > g_tg6532c8))
-                continue;
-            Vec3 n;
-            Terrain_NormalAt((BYTE**)F(BYTE*, s, 0), 0, pos[0], pos[1], &n);
-            BYTE* list;
-            float size;
-            int type;
-            if (n.x < g_tg64c260 && n.y < g_tg64c260)
+            double kx = (double)f3[0] * g_tg64c310;
+            float ky = (float)((double)f3[1] * g_tg64c310), kz = (float)((double)f3[2] * g_tg64c310);
+            pos[0] = (float)(pos[0] - kx);
+            pos[1] = (float)((double)pos[1] - ky);
+            pos[2] = (float)((double)h - kz);
+            if (!(pos[2] > g_tg728838))
+                return;
+            if (pos[2] > g_tg728808)
             {
-                double kx = (double)f3[0] * g_tg64c310;
-                float ky = (float)((double)f3[1] * g_tg64c310), kz = (float)((double)f3[2] * g_tg64c310);
-                pos[0] = (float)(pos[0] - kx);
-                pos[1] = (float)((double)pos[1] - ky);
-                pos[2] = (float)((double)h - kz);
-                if (!(pos[2] > g_tg728838))
-                    continue;
-                if (pos[2] > g_tg728808)
-                {
-                    if ((unsigned)kind > 3)
-                        continue;
-                    static const int lists[4] = {4, 1, 2, 3}, sizes[4] = {4, 1, 2, 3}, types[4] = {5, 2, 3, 4};
-                    list = l[lists[kind]];
-                    size = (float)((double)Tg_Size(sizes[kind]) * scale);
-                    type = types[kind];
-                }
-                else if (kind & 1)
-                {
-                    list = l[4];
-                    size = (float)((double)Tg_Size(4) * scale);
-                    type = 5;
-                }
-                else
-                {
-                    list = l[4];
-                    size = (float)((double)Tg_Size(5) * scale);
-                    type = 6;
-                }
+                if ((unsigned)kind > 3)
+                    return;
+                static const int lists[4] = {4, 1, 2, 3}, sizes[4] = {4, 1, 2, 3}, types[4] = {5, 2, 3, 4};
+                list = l[lists[kind]];
+                size = (float)((double)Tg_Size(sizes[kind]) * scale);
+                type = types[kind];
+            }
+            else if (kind & 1)
+            {
+                list = l[4];
+                size = (float)((double)Tg_Size(4) * scale);
+                type = 5;
             }
             else
             {
-                if (!(h > g_tg728838))
-                    continue;
-                list = l[2];
-                size = (float)((double)Tg_Size(2) * scale);
-                type = 3;
+                list = l[4];
+                size = (float)((double)Tg_Size(5) * scale);
+                type = 6;
             }
-            Patch_AddPlantFromVectors(list, 0, pos, side, size, 1.0f, type);
-            // a tree close to the camera becomes solid
-            if (!(x87_fabs((double)cx - pos[0]) < g_tg64b938) || !(x87_fabs((double)cy - pos[1]) < g_tg64b938))
-                continue;
-            int t = F(int, s, 48);
-            if (t == kSolidTreeSlots || !F(BYTE*, s, 8 + 4 * t))
-                continue;
-            if (!F(int, F(BYTE*, s, 8 + 4 * t), 44))
-                RoomObjects_Attach(s, 0);
-            BYTE* o = F(BYTE*, s, 8 + 4 * F(int, s, 48));
-            o[40] &= 0xfe;
-            F(int, o, 52) = 50;
-            F(float, F(BYTE*, o, 60), 0) = 10.0f;
-            float* q = F(float*, o, 72);
-            double ax = (double)Z[0] * g_tg64c350;
-            float ay = (float)((double)Z[1] * g_tg64c350), az = (float)((double)Z[2] * g_tg64c350);
-            q[0] = (float)(ax + pos[0]);
-            q[1] = (float)((double)ay + pos[1]);
-            q[2] = (float)((double)az + pos[2]);
-            double bx = (double)Z[0] * g_tg64c324;
-            float by = (float)((double)Z[1] * g_tg64c324), bz = (float)((double)Z[2] * g_tg64c324);
-            q[3] = (float)(bx + pos[0]);
-            q[4] = (float)((double)by + pos[1]);
-            q[5] = (float)((double)bz + pos[2]);
-            F(int, s, 48)++;
         }
+        else
+        {
+            if (!(h > g_tg728838))
+                return;
+            list = l[2];
+            size = (float)((double)Tg_Size(2) * scale);
+            type = 3;
+        }
+        if (distant && F(int,list,12)-F(int,list,8)<12) return;
+        Patch_AddPlantFromVectors(list, 0, pos, side, size, 1.0f, type);
+        if (distant) return;
+        // a tree close to the camera becomes solid
+        if (!(x87_fabs((double)cx - pos[0]) < g_tg64b938) || !(x87_fabs((double)cy - pos[1]) < g_tg64b938))
+            return;
+        int t = F(int, s, 48);
+        if (t == kSolidTreeSlots || !F(BYTE*, s, 8 + 4 * t))
+            return;
+        if (!F(int, F(BYTE*, s, 8 + 4 * t), 44))
+            RoomObjects_Attach(s, 0);
+        BYTE* o = F(BYTE*, s, 8 + 4 * F(int, s, 48));
+        o[40] &= 0xfe;
+        F(int, o, 52) = 50;
+        F(float, F(BYTE*, o, 60), 0) = 10.0f;
+        float* q = F(float*, o, 72);
+        double ax = (double)Z[0] * g_tg64c350;
+        float ay = (float)((double)Z[1] * g_tg64c350), az = (float)((double)Z[2] * g_tg64c350);
+        q[0] = (float)(ax + pos[0]);
+        q[1] = (float)((double)ay + pos[1]);
+        q[2] = (float)((double)az + pos[2]);
+        double bx = (double)Z[0] * g_tg64c324;
+        float by = (float)((double)Z[1] * g_tg64c324), bz = (float)((double)Z[2] * g_tg64c324);
+        q[3] = (float)(bx + pos[0]);
+        q[4] = (float)((double)by + pos[1]);
+        q[5] = (float)((double)bz + pos[2]);
+        F(int, s, 48)++;
+    };
+    for (int x=0; x<nx; ++x)
+        for (int y=0; y<ny; ++y)
+            placeTree(ix0+x,iy0+y,false);
+    // Give the original neighbourhood first claim on both patch and solid slots.
+    if (extendedSceneryDistance) {
+        int px=nx/4, py=ny/4;
+        for (int x=-px; x<nx+px; ++x)
+            for (int y=-py; y<ny+py; ++y)
+                if (x<0 || y<0 || x>=nx || y>=ny)
+                    placeTree(ix0+x,iy0+y,true);
+    }
     for (int k = 1; k < 5; k++)
         CallThis(Tg_Nop, l[k]);
 }
@@ -1658,8 +1765,6 @@ extern "C" BYTE* __fastcall Gh_Table(BYTE** s, void*, DWORD x, DWORD y); KING_AL
 extern "C" float __fastcall Gh_Height(BYTE* s, void*, DWORD x, DWORD y); KING_ALIAS("@Gh_Height@16", "@Tile_Height@16")
 KING_VAR(float, g_gh653240, 653240)                   // the cell sizes
 KING_VAR(float, g_gh653244, 653244)
-KING_VAR(float, g_gh64c250, 64c250)                   // 1
-KING_VAR(float, g_gh64c264, 64c264)                   // 0
 KING_VAR(float, g_gh6532f8, 6532f8)                   // off the grid
 
 // the height of grid point (x, y) of tile set t
@@ -1680,71 +1785,40 @@ double __fastcall Grid_HeightAt(BYTE* s, void*, const float* p)
         return g_gh6532f8;
     float gx = (float)(((double)p[0] - F(float, s, 40136)) / F(float, s, 40152));
     float gy = (float)(((double)p[1] - F(float, s, 40148)) / F(float, s, 40156));
+    if (fineMineContacts)
+    {
+        if(mine_tiles::dune.active){
+            double x=(double(p[0])-F(float,s,40136))/F(float,s,40152);
+            double y=(double(p[1])-F(float,s,40148))/F(float,s,40156);
+            if(mine_tiles::dune.contains(x,y))return mine_tiles::dune.height(x,y);
+        }
+        double sharedZ;
+        if(mine_tiles::cliff.active && mine_tiles::cliff.height(
+           (double(p[0])-F(float,s,40136))/F(float,s,40152),
+           (double(p[1])-F(float,s,40148))/F(float,s,40156),sharedZ))
+            return sharedZ;
+        // Preserve the parent cell's diagonal and expose the stored interior samples.
+        const DWORD x = (DWORD)gx, y = (DWORD)gy;
+        const DWORD x1 = x + (gx > x), y1 = y + (gy > y);
+        BYTE** tiles = F(BYTE**, s, 40192);
+        if (roundMineToes) {
+            auto at = [tiles](DWORD i,DWORD j){return Gh_At(tiles,i,j);};
+            double lift = mineToes.correction(gx,gy,at);
+            if (lift > 0)
+                return lift + ht2::physics::terrainCellHeight(x,y,x1,y1,gx-x,gy-y,at);
+        }
+        return ht2::physics::terrainCellHeight(x, y, x1, y1, gx - x, gy - y,
+            [tiles](DWORD ix, DWORD iy) { return Gh_At(tiles, ix, iy); });
+    }
     DWORD X0 = (DWORD)(int)(RoundTerrainGridCoordinate(gx / (double)g_gh653240, false) * g_gh653240);
     DWORD Y0 = (DWORD)(int)(RoundTerrainGridCoordinate(gy / (double)g_gh653244, false) * g_gh653244);
     DWORD X1 = (DWORD)(int)(RoundTerrainGridCoordinate(gx / (double)g_gh653240, true) * g_gh653240);
     DWORD Y1 = (DWORD)(int)(RoundTerrainGridCoordinate(gy / (double)g_gh653244, true) * g_gh653244);
-    double fu0 = (gx - (double)X0) / g_gh653240;
-    float fu = (float)fu0;
-    float fv = (float)((gy - (double)Y0) / g_gh653244);
-    // the triangle: across the cell's diagonal by the parity, 3 the one past it
-    int cross = ((X0 ^ Y0) & 4) != 0;
-    int tri;
-    if (cross)
-        tri = fu0 < (double)g_gh64c250 - fv ? 2 : 3;
-    else
-        tri = fu0 < fv ? 3 : 2;
-    BYTE** T = F(BYTE**, s, 40192);
-    if (fv == g_gh64c264 || fv == g_gh64c250)
-    {
-        // on a row of points
-        DWORD y = fv == g_gh64c264 ? Y0 : Y1;
-        float h0 = Gh_At(T, X0, y);
-        float h1 = Gh_At(T, X1, y);
-        return ((double)h1 - h0) * fu + h0;
-    }
-    float hA, hB, hC;
-    double w;
-    double e;
-    if (!cross)
-    {
-        hA = Gh_At(T, X0, Y0);
-        hB = Gh_At(T, X1, Y1);
-        if (tri == 3)
-        {
-            hC = Gh_At(T, X0, Y1);
-            w = fu / (double)fv;
-            e = ((double)hC - hA) * fv + hA;
-        }
-        else
-        {
-            hC = Gh_At(T, X1, Y0);
-            w = ((double)fu - fv) / ((double)g_gh64c250 - fv);
-            e = ((double)hB - hC) * fv + hC;
-        }
-    }
-    else
-    {
-        hA = Gh_At(T, X1, Y0);
-        hB = Gh_At(T, X0, Y1);
-        if (tri == 3)
-        {
-            hC = Gh_At(T, X1, Y1);
-            w = ((double)fv + fu - g_gh64c250) / fv;
-            e = ((double)hC - hA) * fv + hA;
-        }
-        else
-        {
-            hC = Gh_At(T, X0, Y0);
-            w = fu / ((double)g_gh64c250 - fv);
-            e = ((double)hB - hC) * fv + hC;
-        }
-    }
-    float ww = (float)w;
-    float m = (float)(((double)hB - hA) * fv + hA);
-    if ((tri == 2 && cross) || (!cross && tri == 3))
-        return e + ((double)m - e) * ww;
-    return m + (e - m) * ww;
+    const double u = (gx - (double)X0) / g_gh653240;
+    const float v = (float)((gy - (double)Y0) / g_gh653244);
+    BYTE** tiles = F(BYTE**, s, 40192);
+    return ht2::physics::terrainCellHeight(X0, Y0, X1, Y1, u, v,
+        [tiles](DWORD x, DWORD y) { return Gh_At(tiles, x, y); });
 }
 
 } // extern "C"

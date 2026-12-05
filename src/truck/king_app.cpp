@@ -6,8 +6,17 @@ extern "C" void __cdecl Hud_Frame();
 extern "C" void __fastcall Med5c3990_Destroy(BYTE* s);
 extern "C" void __fastcall Player_Controls(BYTE* s, void*);
 
+#ifdef HT2_SDL_DRIVE
+void GameDrivePoll(HWND hwnd);
+void GameDrivePlayer(BYTE* player);
+void GameDriveShutdown();
+#endif
+
 void CKingApp::Destruct()
 {
+#ifdef HT2_SDL_DRIVE
+    GameDriveShutdown();
+#endif
     vtbl = (void**)&g_vtblCKingApp;
     Joy_Shutdown();
     for (int i = 0; i < 6; i++)
@@ -25,10 +34,17 @@ void CKingApp::PreExecute()
     else
         g_6974bc = (float)g_pMainView->m_2968;
 
+#ifdef HT2_SDL_DRIVE
+    GameDrivePoll(g_hWnd);
+#endif
     if (g_p6d2078 && g_p6d2078->m_616 && Car_InList(g_p6d2078->m_616)
         && g_p6d2078->m_616->m_21600 && g_p6d2078->m_616->m_21600->m_10048 == 1
         && (g_pMainView->m_flags & WND_VISIBLE))
+#ifdef HT2_SDL_DRIVE
+        GameDrivePlayer((BYTE*)g_p6d2078);
+#else
         Player_Controls((BYTE*)g_p6d2078, 0);
+#endif
 }
 
 // After the windows have executed: the engine's overlays, then the joystick

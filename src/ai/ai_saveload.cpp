@@ -2,7 +2,11 @@
 // of its save files.
 
 #include "king.h"
-#include <objbase.h>
+#include "ai_stream_win.h"
+#include "freight_gears.h"
+#include "freight_admission.h"
+extern bool useFreightManualGears;
+#include "../portable/ai_chunks.h"
 #include "x87.h"
 
 #define F(type, p, off) (*(type*)((BYTE*)(p) + (off)))
@@ -561,25 +565,31 @@ extern "C" void FUN_483320(); KING_ALIAS("_FUN_483320", "_Load_FixPlayers")
 // [FUN_4835d0] loads the AI state from its stream in a saved game, then fixes the links
 extern "C" void __cdecl AI_LoadFromStorage(IStorage* stg)
 {
-    WCHAR name[260];
-    MultiByteToWideChar(0, 0, s_aiStream66ff3c, -1, name, 260);
-    IStream* s;
-    if (stg->OpenStream(name, 0, 16, 0, &s) < 0)
-        AiError(0, 1, (const char*)s_svldFile, (const char*)s_svldId, 794, s_errOpen66ff58, &g_empty68d1c0s, &g_empty68d1c0s);
-    STATSTG st;
-    s->Stat(&st, 1);
-    BYTE* p = (BYTE*)operator new(st.cbSize.LowPart);
-    ULONG read = 0;
-    if (s->Read(p, st.cbSize.LowPart, &read) < 0)
-        AiError(0, 1, (const char*)s_svldFile, (const char*)s_svldId, 802, s_errRead66ff40, &g_empty68d1c0s, &g_empty68d1c0s);
-    s->Release();
-    Ai_LoadState(p);
-    operator delete(p);
+    {
+        ht2::AiStreamBytes bytes;
+        const auto error = ht2::read_ai_stream(stg, bytes);
+        if (error != ht2::StreamError::none) {
+            const bool open = error == ht2::StreamError::open;
+            AiError(0, 1, s_svldFile, s_svldId, open ? 794 : 802, open ? s_errOpen66ff58 : s_errRead66ff40,
+                    &g_empty68d1c0s, &g_empty68d1c0s);
+            return;
+        }
+        const auto framing = ht2::walk_ai_chunks(bytes.data, bytes.size);
+        if (framing.error) {
+            char detail[100];
+            sprintf(detail, "%s at byte %u", framing.error, static_cast<unsigned>(framing.offset));
+            AiError(0, 1, s_svldFile, s_svldId, 802, s_errRead66ff40, detail, &g_empty68d1c0s);
+            return;
+        }
+        Ai_LoadState(bytes.data);
+    }
     Players_Each4776b0();
     Routes_Each477600();
     Ambushes_Each477600();
     Load_RelinkPlayers();
     Load_FixPlayers();
+    freight_admission::Load(stg,Save_RebaseTime);
+    freight_gears::Load(stg,AI_Now(),useFreightManualGears);
 }
 
 // ---------------------------------------------------------------------------
@@ -699,7 +709,7 @@ void __cdecl Load_RelinkPlayers()
 
 // === loading a present (FUN_481b20)
 
-KING_VAR(AsmLabel, g_tagPRES, 66fe40)
+KING_VAR(AsmLabel, g_tagPRNT, 66fe40)
 KING_VAR(AsmLabel, g_tag66fe38, 66fe38)
 KING_VAR(AsmLabel, g_tag66fe30, 66fe30)
 KING_VAR(void*, g_pr68d11c, 68d11c)
@@ -765,12 +775,12 @@ static void Pr_Record48(BYTE* e, BYTE** cur)
 
 extern "C" {
 
-// [FUN_481b20] loads a present (PRES): its 112-byte record with the sub-blocks 66fe38 (+88) and 66fe30 (+20,
+// [FUN_481b20] loads a present (PRNT): its 112-byte record with the sub-blocks 66fe38 (+88) and 66fe30 (+20,
 // whose orders' times are rebased), adds it to the presents and hands it to the handler 68d11c
 void __cdecl Load_Present(BYTE** cur)
 {
     LoadChunkS c;
-    if (LoadChunk_Open(&c, cur, g_tagPRES)) {
+    if (LoadChunk_Open(&c, cur, g_tagPRNT)) {
         BYTE* e = (BYTE*)operator new(112);
         if (e) {
             F(int, e, 0) = -1;
@@ -855,13 +865,13 @@ static void Sp_Put(BYTE** v, const void* p, int n)
 
 extern "C" {
 
-// [FUN_481790] writes present p as a PRES block of the save data v: the record (the layout Load_Present
+// [FUN_481790] writes present p as a PRNT block of the save data v: the record (the layout Load_Present
 // reads), its 66fe38 sub-record (+88; 8 bytes of the block's own bookkeeping in the middle, which the loader
 // skips) and its 66fe30 orders (+20)
 void __cdecl Save_Present(BYTE** v, BYTE* p)
 {
     Sp_Block outer;
-    Sp_Begin(&outer, v, g_tagPRES);
+    Sp_Begin(&outer, v, g_tagPRNT);
     static const int first[] = {8, 12, 16, 24, 0};
     for (int k : first)
         Sp_Put(v, p + k, 4);
@@ -1047,6 +1057,9 @@ void __cdecl AI_SaveToStorage(IStorage* stg)
     CallC(FUN_490ce0, v, &mark);
     ULONG written = 0;
     if (s->Write(v[0], (ULONG)(v[1] - v[0]), &written) < 0)
+        AiError(0, 256, (const char*)s_svldFile, (const char*)s_svldId, 775, s_sv66ff14, &g_empty68d1c0s,
+                &g_empty68d1c0s);
+    if (!freight_admission::Save(stg) || !freight_gears::Save(stg,AI_Now(),useFreightManualGears))
         AiError(0, 256, (const char*)s_svldFile, (const char*)s_svldId, 775, s_sv66ff14, &g_empty68d1c0s,
                 &g_empty68d1c0s);
     s->Release();

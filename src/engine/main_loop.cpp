@@ -15,6 +15,7 @@
 // The functions keep the behaviour of the assembly they replace.
 
 #include "king.h"
+#include "company_panel.h"
 #include <intrin.h>
 
 // The compiler references _fltused when floating point is used; it comes
@@ -203,6 +204,7 @@ void CGameApp::ProcessInput()
                                                           : WindowFromPoint(m_mouseX, m_mouseY);
             if (target && !m_bPaused) {
                 target->m_pSurface->ScreenToClient(&ev.x, &ev.y);
+                company_panel::MapMouse(target,ev);
                 target->v_OnInput(&ev);
             }
             break;
@@ -224,8 +226,8 @@ void CGameApp::ProcessInput()
                     v_OnPausedKey(ev.key);
                 }
             }
-            if (ev.msg == WM_SYSKEYDOWN && ev.key == VK_F4)
-                v_RequestQuit();
+            if (ev.msg==WM_LBUTTONDBLCLK || ev.msg==WM_RBUTTONDBLCLK)
+                company_panel::MapMouse(m_pInputWnd,ev);
             v_DispatchInput(&ev);
             break;
         }

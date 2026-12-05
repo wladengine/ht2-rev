@@ -41,7 +41,7 @@ try {
         $negative=@('')
         if($name -eq 'terrain_abi') { $negative=@('caller','wrapper','plant','height','arch') }
         if($name -eq 'grid_abi') { $negative=@('direct','join','join-caller','marine') }
-        if($name -eq 'solo_audit') { $negative=@('speed','dust','tyre','contact-axes','licence-recipient','light-lifetime','light-distance','wheel-plane','wheel-support','body-planes') }
+        if($name -eq 'solo_audit') { $negative=@('speed','dust','tyre','wheel-load-sum','wheel-slip-reset','wheel-brake','wheel-contact','ground-sweep','contact-axes','licence-recipient','light-lifetime','mesh-lights','light-distance','wheel-plane','wheel-support','body-planes','reflection-full') }
         if($name -eq 'ui_contract') { $negative=@('dates','map','hints') }
         if($name -eq 'network_address') { $negative=@('enum','size','write','all') }
         foreach($variant in $negative) {

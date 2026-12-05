@@ -7,6 +7,12 @@
 #include <intrin.h>
 #include <string.h>
 #include "vecmath.h"
+#include "../engine/panel_text.h"
+#include "../engine/company_panel.h"
+#include "scene_lights.h"
+#include "map_overlay.h"
+#include "save_slots.h"
+#include "panel_money.h"
 #include "x87.h"
 
 #define F(type, p, off) (*(type*)((BYTE*)(p) + (off)))
@@ -440,7 +446,7 @@ extern "C" int* __cdecl Carat_WindowRectBelow(int* out, void* window)
     int r[4];
     Win_GetRect((BYTE*)window, 0, r);
     out[0] = r[0];
-    out[1] = r[1] + 50;
+    out[1] = r[1] + panel_text::DashboardHeight(r[3]-r[1]);
     out[2] = r[2];
     out[3] = r[3];
     return out;
@@ -855,6 +861,7 @@ extern "C" void __fastcall Rec_Mark(BYTE* self, void*);
 extern "C" void __fastcall List_Clear(BYTE* self, void*);
 extern "C" void FUN_5c0cf0(); KING_ALIAS("_FUN_5c0cf0", "@List_Clear@8")
 extern "C" void __cdecl Save_ListEntries(const char* name, BYTE* list);
+static void Save_FillList(const char* name, BYTE* list, bool dated);
 extern "C" void FUN_51d0e0(); KING_ALIAS("_FUN_51d0e0", "_Save_ListEntries")
 extern "C" int __fastcall Win_Activate(BYTE* self, void*);
 extern "C" void FUN_5d8610(); KING_ALIAS("_FUN_5d8610", "@Win_Activate@8")
@@ -962,7 +969,7 @@ extern "C" void __fastcall Screen_SetPlayer(BYTE* self, void*, int a)
 {
     F(int, self, 512) = a;
     List_Clear((BYTE*)(F(void*, self, 500)), 0);
-    Save_ListEntries((const char*)(g_6cecd8 + 632), (BYTE*)(F(void*, self, 500)));
+    Save_FillList((const char*)(g_6cecd8 + 632), F(BYTE*, self, 500), true);
     if (!F(char, self, 372)) {
         BYTE* o = F(BYTE*, F(BYTE*, self, 500), 300);
         const char* s = o ? F(const char*, o, 12) : 0;
@@ -1662,7 +1669,7 @@ extern "C" void __fastcall Settings_Save(BYTE* self, void*)
 extern "C" void __fastcall Shell51e7a0_Apply(BYTE* self, void*)
 {
     List_Clear((BYTE*)(F(void*, self, 504)), 0);
-    Save_ListEntries((const char*)(g_6cecd8 + 632), (BYTE*)(F(void*, self, 504)));
+    Save_FillList((const char*)(g_6cecd8 + 632), F(BYTE*, self, 504), true);
     if (F(int, g_6cec6c, 1316))
         F(int, F(BYTE*, self, 500), 40) = 1;
     else {
@@ -1932,8 +1939,7 @@ extern "C" void FUN_5ba3d0(); KING_ALIAS("_FUN_5ba3d0", "@Palette_Apply@8")
 extern "C" void FUN_527ea0(); KING_ALIAS("_FUN_527ea0", "_Carat_SetView")
 extern "C" void __cdecl Sys_Log(const char* text, int value);
 extern "C" void FUN_5d2ba0(); KING_ALIAS("_FUN_5d2ba0", "_Sys_Log")    // log (text, value)
-extern "C" __declspec(dllimport) void __stdcall CoTaskMemFree(void* p);
-struct GsStatStg { WCHAR* pwcsName; DWORD rest[17]; };    // STATSTG
+extern "C" void List_AddWithDate(BYTE* list, const char* name, const char* date);
 extern "C" void FUN_5b6bf0(); KING_ALIAS("_FUN_5b6bf0", "@Surface_Prepare@4")    // surface: prepare
 extern "C" void __cdecl Dd_ChooseTextureFormat(int kind, int b);
 extern "C" BOOL __cdecl Dd_TestModeKind(int w, int h, int bytes, DWORD flags, int* kind, int* result, DWORD* mem, DWORD* freeMem);
@@ -1977,7 +1983,22 @@ KING_VAR(int, g_gs6f2ed4, 6f2ed4)
 KING_VAR(int, g_gs6f2ed8, 6f2ed8)
 
 // [FUN_51d0e0..$L_51d114] adds the names of the elements of the sub-storage 67683c of a save storage to a list
+struct SaveListContext { BYTE* list; bool dated; };
+
+static void Save_AddSlot(const SaveSlot& slot, void* context)
+{
+    const SaveListContext& view = *static_cast<SaveListContext*>(context);
+    const char* name = Str_FromWide(slot.name);
+    if (name && *name)
+        List_AddWithDate(view.list, name, view.dated ? slot.localTime : nullptr);
+}
+
 extern "C" void __cdecl Save_ListEntries(const char* name, BYTE* list)
+{
+    Save_FillList(name, list, false);
+}
+
+static void Save_FillList(const char* name, BYTE* list, bool dated)
 {
     void* stg = Save_OpenStorage(name, 1);
     if (!stg)
@@ -1986,28 +2007,9 @@ extern "C" void __cdecl Save_ListEntries(const char* name, BYTE* list)
     ComCall(stg, 24, (const WCHAR*)Str_ToWide((char*)s_gs67683c), (void*)0, 16, (void*)0, 0, &sub);
     if (sub)
     {
-        void* en;
-        long hr = ComCall(sub, 44, 0, (void*)0, 0, &en);
-        if (!hr)
-        {
-            ComCall(en, 20);
-            GsStatStg st;
-            memset(&st, 0, sizeof st);
-            if (!ComCall(en, 12, 1, &st, (void*)0))
-            {
-                do
-                {
-                    char* s = Str_FromWide(st.pwcsName);
-                    if (s && *s)
-                        List_AddNamed(list, 0, s);
-                    if (st.pwcsName)
-                        CoTaskMemFree(st.pwcsName);
-                    memset(&st, 0, sizeof st);
-                } while (!ComCall(en, 12, 1, &st, (void*)0));
-            }
-            ComCall(en, 8);
-        }
-        else
+        SaveListContext view = {list, dated};
+        long hr = ReadSaveSlots(static_cast<IStorage*>(sub), Save_AddSlot, &view);
+        if (hr < 0)
             Sys_Log((char*)s_gs677658, hr);
         ComCall(sub, 8);
     }
@@ -2062,6 +2064,8 @@ extern "C" int __cdecl Shell_VideoSettings(int idx, const char* section, int a3,
 // [FUN_512c70..$L_512e06] leaves the game screens: frees the lights, fonts and menu objects, switches to 800x600 and back to the shell view
 extern "C" void __cdecl Shell_LeaveGameScreens()
 {
+    map_overlay::ReleaseImages();
+    panel_text::Release();
     BYTE* lights = g_gsLights;
     if (lights)
     {
@@ -2314,10 +2318,49 @@ static void Shell_DrawWithBackdrop(BYTE* s, int a)
         Bitmap_Draw((BYTE*)(F(int, g_69684c, 12)), 0, 0, (BYTE*)g_6ce4f4);
     List_DrawAt(s, 0, a);
 }
-// [$L_5117a0]
-extern "C" void __fastcall Shell_5117a0(BYTE* s, void*, int a) { Shell_DrawWithBackdrop(s, a); }
-// [$L_51e840]
-extern "C" void __fastcall Shell_51e840(BYTE* s, void*, int a) { Shell_DrawWithBackdrop(s, a); }
+KING_VAR(int, leftPanelOriginY, 6ced10)
+KING_VAR(BYTE*, pauseLoadPage, 6ceca4)
+KING_VAR(BYTE*, pauseControlsPage, 6cec74)
+KING_VAR(BYTE*, pauseSoundPage, 6cec78)
+KING_VAR(BYTE*, pauseConfirmPage, 6cecec)
+extern "C" void __cdecl Notice_DrawPanelMessage(int left);
+
+static void Shell_DrawLeftPanel(BYTE* s, int a, int referenceWidth)
+{
+    BYTE* view = F(BYTE*,s,-52);
+    if (F(int,view,116)!=1) {
+        Shell_DrawWithBackdrop(s,a);
+        return;
+    }
+    if (g_6ce4f4)
+        Bitmap_Draw(F(BYTE*,g_69684c,12),0,0,(BYTE*)g_6ce4f4);
+    BYTE* root = F(BYTE*,view,96);
+    Notice_DrawPanelMessage(MulDiv(referenceWidth,F(WORD,root ? root : view,2),768));
+    company_panel::Paint paint(s-64,view,leftPanelOriginY,true,false,true);
+    List_DrawAt(s,0,a);
+}
+
+// [$L_5117a0] In-game pause menu
+extern "C" void __fastcall Shell_5117a0(BYTE* s, void*, int a)
+{
+    Shell_DrawLeftPanel(s,a,215);
+}
+
+// [$L_51e840] Save/load and other in-game shell pages
+
+extern "C" void __fastcall Shell_51e840(BYTE* s, void*, int a)
+{
+    BYTE* window = s-64;
+    const bool saving = window==g_6ceca0;
+    if (saving || window==pauseLoadPage) {
+        BYTE* list = F(BYTE*,window,saving ? 500 : 504);
+        Shell_DrawLeftPanel(s,a,F(int,list,320)==210 ? 307 : 215);
+    } else if (window==pauseControlsPage || window==pauseSoundPage || window==pauseConfirmPage) {
+        Shell_DrawLeftPanel(s,a,215);
+    } else {
+        Shell_DrawWithBackdrop(s,a);
+    }
+}
 
 // [$L_51fd30] asks (FUN_5d8bb0) only in states 0-2, 5 and over except 6, and without +1316 of 6cec6c
 extern "C" int __fastcall Shell_51fd30(BYTE* s, void*, int a)
@@ -2567,7 +2610,12 @@ static void Gs_DrawItem(BYTE* s, BYTE* list, void (*find)(), int px, int py, int
     sprintf(buf, (const char*)s_gamshe6772b0, rec[2], rec[3], rec[5], rec[6]);
     if (textFirst)
         Bitmap_Draw((BYTE*)(F(int, s, -52)), px, py, pic);
-    Text_Draw(F(int, s, -52), tx, ty, (BYTE*)(F(int, g_gamshe696ca0, 2864)), buf, 5, 0);
+    BYTE* surface=F(BYTE*,s,-52);
+    BYTE* font=F(BYTE*,g_gamshe696ca0,2864);
+    // The preview has room for the original eight-pixel digits. Match the
+    // selected row's contrast while retaining the timestamp's native glyphs.
+    int stampColor=panel_text::EnhancedFontsEnabled() ? F(int,list,108) : 5;
+    Text_Draw((int)surface,tx,ty,font,buf,stampColor,0);
     if (textFirst)
         CallVirt(pic, 0, 1);
 }
@@ -3365,7 +3413,7 @@ extern "C" BYTE* __fastcall ShellScreen520240_Construct(BYTE* s, void*, BYTE* pa
     Shell_MoveCtl(b, 25, 655);
     Ctl_AddChild(p1, 0, p2, 0);
     Control_FitSize(p1, 0);
-    Shell_MoveCtl(p1, g_q29_6ced14, g_q29_6ced18);
+    Shell_MoveCtl(p1, F(WORD,F(BYTE*,s,12),0)-225, g_q29_6ced18);
     Ctl_AddChild(F(BYTE*, s, 56), 0, p1, 0);
     return s;
 }
@@ -3388,6 +3436,22 @@ KING_VAR(AsmLabel, s_q31_677788, 677788)
 KING_VAR(AsmLabel, s_q31_677780, 677780)
 KING_VAR(AsmLabel, s_q31_67777c, 67777c)
 
+// Reserve a separate column while keeping the original width for slot names.
+static void WidenSaveList(BYTE* list)
+{
+    int width = 0;
+    for (int off = 16; off <= 20; off += 4) {
+        BYTE* font = F(BYTE*, list, off);
+        if (!font)
+            continue;
+        int w = Font_TextWidth(font, 0, "88.88.8888 88:88");
+        if (w > width)
+            width = w;
+    }
+    F(int, list, 52) += width + 8;
+    F(int, list, 320) += width + 8;
+}
+
 // [FUN_51e340] constructor (parent, -): a shell screen (vtables 64e598, 64e558 at +64): buttons 172, 282 and the
 // lit 110 (+500), a list box 190 of 10 lines (+504) with its scroll bar; the panel at 6ced0c
 extern "C" BYTE* __fastcall ShellScreen51e340_Construct(BYTE* s, void*, BYTE* parent, int)
@@ -3400,13 +3464,15 @@ extern "C" BYTE* __fastcall ShellScreen51e340_Construct(BYTE* s, void*, BYTE* pa
     F(DWORD*, s, 48) = Shell_CreateCursorReference();
     BYTE* p = Shell_NewPanel(4);
     Shell_PlainStyles(p + 68, Game_568fd0() == 2 ? (const char*)s_q31_6777fc : (const char*)s_q31_6777e4);
-    BYTE* b = Shell_ModeButtonC((int)(const char*)s_q31_6777a4, 172);
+    BYTE* backplate = F(BYTE*, p, 96);
+    bool wide = backplate && F(WORD, backplate, 20) == 307;
+    BYTE* b = Shell_ModeButtonC((int)(wide ? "wide_load_nsave" : (const char*)s_q31_6777a4), 172);
     Ctl_AddChild(p, 0, b, 0);
     Shell_MoveCtl(b, 24, 769);
-    b = Shell_ModeButtonC((int)(const char*)s_q31_67779c, 282);
+    b = Shell_ModeButtonC((int)(wide ? "wide_load_delgame" : (const char*)s_q31_67779c), 282);
     Ctl_AddChild(p, 0, b, 0);
     Shell_MoveCtl(b, 24, 724);
-    b = Shell_ModeButtonC((int)(const char*)s_q31_6777dc, 110);
+    b = Shell_ModeButtonC((int)(wide ? "wide_load_load" : (const char*)s_q31_6777dc), 110);
     F(BYTE*, s, 500) = b;
     Ctl_AddChild(p, 0, b, 0);
     F(int, b, 40) = 1;
@@ -3414,6 +3480,12 @@ extern "C" BYTE* __fastcall ShellScreen51e340_Construct(BYTE* s, void*, BYTE* pa
     BYTE* m = (BYTE*)operator new(352);
     BYTE* l = m ? ListBox_Construct(m, 0, (const char*)s_q31_677788, 4, 190) : 0;
     F(BYTE*, s, 504) = l;
+    WidenSaveList(l);
+    if (wide) {
+        // List_Layout reserves ten more pixels for the scrollbar.
+        F(int, l, 52) = F(int, l, 44) + 211;
+        F(int, l, 320) = 210;
+    }
     Style_Assign((DWORD*)(l + 68), 0, (const DWORD*)((void*)g_6ce408));
     Style_Assign((DWORD*)(l + 104), 0, (const DWORD*)((void*)g_6ce3b8));
     Style_Assign((DWORD*)(l + 140), 0, (const DWORD*)((void*)g_6ceb38));
@@ -3541,13 +3613,15 @@ extern "C" BYTE* __fastcall ShellSave51dab0_Construct(BYTE* s, void*, BYTE* pare
     F(DWORD*, s, 48) = Shell_CreateCursorReference();
     BYTE* p = Shell_NewPanel(4);
     Shell_PlainStyles(p + 68, Game_568fd0() == 2 ? (const char*)s_q33_6777c4 : (const char*)s_q33_6777ac);
-    BYTE* b = Shell_ModeButtonC((int)(const char*)s_q31_6777a4, 172);
+    BYTE* backplate = F(BYTE*, p, 96);
+    bool wide = backplate && F(WORD, backplate, 20) == 307;
+    BYTE* b = Shell_ModeButtonC((int)(wide ? "wide_save_nsave" : (const char*)s_q31_6777a4), 172);
     Ctl_AddChild(p, 0, b, 0);
     Shell_MoveCtl(b, 24, 769);
-    b = Shell_ModeButtonC((int)(const char*)s_q31_67779c, 282);
+    b = Shell_ModeButtonC((int)(wide ? "wide_save_delgame" : (const char*)s_q31_67779c), 282);
     Ctl_AddChild(p, 0, b, 0);
     Shell_MoveCtl(b, 24, 724);
-    b = Shell_ModeButtonC((int)(const char*)s_q33_677794, 173);
+    b = Shell_ModeButtonC((int)(wide ? "wide_save_save" : (const char*)s_q33_677794), 173);
     Ctl_AddChild(p, 0, b, 0);
     if (F(int, g_q30_6cec6c, 1316))
         F(int, b, 40) = 1;
@@ -3555,6 +3629,12 @@ extern "C" BYTE* __fastcall ShellSave51dab0_Construct(BYTE* s, void*, BYTE* pare
     BYTE* m = (BYTE*)operator new(352);
     BYTE* l = m ? ListBox_Construct(m, 0, (const char*)s_q31_677788, 4, 160) : 0;
     F(BYTE*, s, 500) = l;
+    WidenSaveList(l);
+    if (wide) {
+        // List_Layout reserves ten more pixels for the scrollbar.
+        F(int, l, 52) = F(int, l, 44) + 211;
+        F(int, l, 320) = 210;
+    }
     Style_Assign((DWORD*)(l + 68), 0, (const DWORD*)((void*)g_6ce408));
     Style_Assign((DWORD*)(l + 104), 0, (const DWORD*)((void*)g_6ce3b8));
     Style_Assign((DWORD*)(l + 140), 0, (const DWORD*)((void*)g_6ceb38));
@@ -3583,7 +3663,7 @@ extern "C" BYTE* __fastcall ShellSave51dab0_Construct(BYTE* s, void*, BYTE* pare
     F(int, e, 28) = 174;
     CallVirt(e, 20);
     Shell_MoveCtl(e, 44, 472);
-    F(int, e, 52) = F(int, e, 44) + 100;
+    F(int, e, 52) = F(int, e, 44) + (wide ? 196 : 100);
     F(int, e, 32) |= 0x40000000;
     Ctl_AddChild(p, 0, e, 0);
     Control_FitSize(p, 0);
@@ -4285,6 +4365,10 @@ extern "C" BYTE* __fastcall ShellScreen526470_Construct(BYTE* s, void*, BYTE* pa
     Button_SetImages(F(BYTE*, F(BYTE*, s, 1032), 340), (const char*)s_q31_67777c, (const char*)s_q31_677780);
     Shell_MoveCtl(F(BYTE*, F(BYTE*, s, 1032), 340), 319, -12);
     Split_Resize(F(BYTE*, F(BYTE*, s, 1032), 340), 0, 219);
+    BYTE* bar=F(BYTE*,F(BYTE*,s,1032),340);
+    BYTE* arrow=F(BYTE*,bar,288);
+    // List_Layout used the font width. F4 installs wider arrow images.
+    F(int,bar,52)=F(int,bar,44)+F(int,arrow,52)-F(int,arrow,44);
     Shell_MoveCtl(F(BYTE*, s, 1032), 20, 537);
     F(int, F(BYTE*, s, 1032), 344) = 8;
     F(int, F(BYTE*, F(BYTE*, s, 1032), 340), 28) = 187;
@@ -5015,10 +5099,15 @@ extern "C" void FUN_569740(); KING_ALIAS("_FUN_569740", "_Messages_Get1288")
 extern "C" void FUN_5ea170(); KING_ALIAS("_FUN_5ea170", "_Text_Draw")
 // [$L_525f70] draws the list part on dc: the movie frame first when one plays, the list, then the caption of the
 // current driver (texts 111..116; 111 with none) in the message font at +51, +116 of the +288 frame
+static void StationLabel(BYTE* surface,int x,int y,int width,BYTE* font,const char* text,int color);
+
 extern "C" void __fastcall DriverChoice_Draw(BYTE* s, void*, int dc)
 {
     if (g_6ce4f4)
         Bitmap_Draw((BYTE*)(F(int, g_69684c, 12)), 0, 0, (BYTE*)g_6ce4f4);
+    BYTE* dst = F(BYTE*,s,-52);
+    // The radio artwork was positioned on a child surface with a 50 px reference inset.
+    company_panel::Paint paint(s-64,dst,F(int,dst,116)==1,50);
     List_DrawAt(s, 0, dc);
     BYTE* fr = F(BYTE*, s, 288);
     int x = F(int, fr, 44);
@@ -5031,8 +5120,7 @@ extern "C" void __fastcall DriverChoice_Draw(BYTE* s, void*, int dc)
     else
         return;
     const char* t = (const char*)Table71e858_Get(id);
-    int font = Messages_Get1288();
-    Text_Draw(F(int, s, -52), x + 51, y + 116, (BYTE*)font, t, 4, 0);
+    StationLabel(dst,x+51,y+116,0,(BYTE*)Messages_Get1288(),t,4);
 }
 
 // ---------------------------------------------------------------------------
@@ -5767,6 +5855,8 @@ KING_VAR(BYTE*, g_q85_6cec98, 6cec98)
 KING_VAR(int, g_q85_6ced70, 6ced70)
 // [$L_5125b0] the files of scene name: the folder of s (+648) with ENV\, or in a race (6cec6c +1316) MENV\, MTR\
 // or MTB\ by its kind (6cec98 +384); name.b3d; the resources name.res, name1.res or name2.res by the detail level
+extern bool preparedRoadRegions;
+extern bool roundPriozerskDescent;
 extern "C" void __fastcall Game_SceneFiles(BYTE* s, void*, const char* name, char* dir, char* b3d, char* res)
 {
     strcpy(dir, F(const char*, s, 648));
@@ -5790,12 +5880,33 @@ extern "C" void __fastcall Game_SceneFiles(BYTE* s, void*, const char* name, cha
     case 1: strcat(res, "1.res"); break;
     case 0: strcat(res, "2.res"); break;
     }
+    if (preparedRoadRegions && !strcmp(sub, "ENV\\") && strlen(name)==2) {
+        // Keep the scene and texture names unchanged, including overlay lookup.
+        char path[512];
+        const char* variant = roundPriozerskDescent && !_stricmp(name,"ak") ? "PNV" : "RNV";
+        auto present = [&](const char* file) {
+            if (_snprintf_s(path, sizeof(path), _TRUNCATE, "%s%s\\%s", F(const char*, s, 648), variant, file)<0)
+                return false;
+            FILE* f = fopen(path, "rb");
+            if (!f) return false;
+            fclose(f);
+            return true;
+        };
+        if (!present("manifest.json") || !present(b3d) || !present(res)) variant="RNV";
+        if (present("manifest.json") && present(b3d) && present(res)) {
+            memcpy(dir + strlen(dir)-4, variant, 3);
+            if (getenv("HT2_TRACE_ROAD_REGIONS")) {
+                FILE* trace = fopen("road-regions.log", "a");
+                if (trace) { fprintf(trace, "%s%s\n",dir,b3d); fclose(trace); }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // The statistics screen.
 
-extern "C" void __cdecl Hud_DrawLights(BYTE* surface, int x, int y, int alt);
+extern "C" void __cdecl Hud_DrawServiceLights(BYTE* surface, int x, int y, BYTE* panel);
 extern "C" void __cdecl Ai_GetPlayerData(BYTE* p, BYTE* o);
 extern "C" void FUN_43fc40(); KING_ALIAS("_FUN_43fc40", "_Ai_GetPlayerData")
 KING_VAR(int, g_q86_6ced14, 6ced14)
@@ -5803,22 +5914,70 @@ KING_VAR(int, g_q86_6ced18, 6ced18)
 KING_VAR(BYTE*, g_q86_6ced24, 6ced24)
 // [$L_521e00] draws the screen at a: the player's money and the race money (+312), the player's name, the 20
 // counters of +316 in three columns (the 247 one always) and the 8 of +396 in two
+extern "C" void __cdecl Font_DrawMessageAtScale(BYTE*,int,int,int,BYTE*,const BYTE*,DWORD,int,float);
+static void StationLabel(BYTE* surface,int x,int y,int width,BYTE* font,const char* text,int color)
+{
+    if (const auto* layout=company_panel::drawing) {
+        int dx=layout->x(x), dy=layout->y(y);
+        if (width && panel_text::DrawScaledField(surface,dx,dy,layout->size(width),text,0xffffff,
+                                                 layout->size(15),width)) return;
+        Font_DrawMessageAtScale(surface,dx,dy,Font_TextWidth(font,0,text)+1,font,(const BYTE*)text,
+                                color,0,layout->textHeight/768.f);
+    } else Text_Draw((int)surface,x,y,font,text,color,0);
+}
+
+// Bounds are in the station artwork's reference coordinates. Preserve the
+// horizontal anchors (including the right-aligned seven-segment displays).
+static void StationRow(BYTE* surface,int x,int top,int height,int width,BYTE* font,const char* text,int color)
+{
+    if (!font || !text) return;
+    const auto* layout=company_panel::drawing;
+    if (layout && width && panel_text::DrawRowLabel(surface,layout->x(x),layout->y(top),
+            layout->size(width),layout->size(height),text,0xffffff,layout->size(15))) return;
+    const int glyphHeight=F(int,font,20), stride=(F(int,font,24)+7)/8;
+    int first=glyphHeight, end=0;
+    const BYTE* bits=F(BYTE*,font,28);
+    if (bits) {
+        for (const BYTE* p=(const BYTE*)text; *p; ++p) {
+            const int index=*p-F(int,font,4);
+            if (index<0 || *p>F(int,font,8)) continue;
+            const BYTE* row=bits+index*glyphHeight*stride;
+            for (int y=0; y<glyphHeight; ++y,row+=stride) {
+                for (int b=0;b<stride;++b) if (row[b]) {
+                    if (y<first) first=y;
+                    if (y+1>end) end=y+1;
+                    break;
+                }
+            }
+        }
+    }
+    if (end<=first) { first=0; end=glyphHeight; }
+    int baseline=top+(height-end+first)/2-first+glyphHeight;
+    StationLabel(surface,x,baseline,0,font,text,color);
+}
+
 extern "C" void __fastcall Stats_Draw(BYTE* s, void*, int a)
 {
     char buf[32];
     BYTE info[192];
     BYTE* dst = F(BYTE*, s, -52);
+    const int originY=g_q86_6ced18;
+    const int originX=F(WORD,dst,0)-224;
+    company_panel::Paint paint(s-64,dst,originY,F(int,dst,116)==1,true);
+    auto value=[&](int x,int y,int width,const char* text) {
+        StationLabel(dst,originX+x,originY+y,width,g_q86_6ced24,text,5);
+    };
     List_DrawAt(s, 0, a);
-    Hud_DrawLights((BYTE*)a, g_q86_6ced14 - 362, g_q86_6ced18 - 233, 1);
+    Hud_DrawServiceLights((BYTE*)a, originX - 362, originY - 233, s);
     int id;
     Player_CarId(&id);
     sprintf(buf, "$%d", (int)Player_GetBalance((BYTE*)id));
-    Text_Draw((int)dst, g_q86_6ced14 - 140, g_q86_6ced18 + 764, g_q86_6ced24, buf, 5, 0);
+    StationRow(dst,originX-140,originY+746,19,63,g_q86_6ced24,buf,5);
     sprintf(buf, "$%d", F(int, s, 312));
-    Text_Draw((int)(F(BYTE*, s, -52)), g_q86_6ced14 + 40, g_q86_6ced18 + 764, g_q86_6ced24, buf, 5, 0);
+    StationRow(dst,originX+40,originY+746,19,63,g_q86_6ced24,buf,5);
     Player_CarId(&id);
     Ai_GetPlayerData((BYTE*)id, info);
-    Text_Draw((int)(F(BYTE*, s, -52)), g_q86_6ced14 - 300, g_q86_6ced18 + 478, g_q86_6ced24, F(const char*, info, 20), 5, 0);
+    StationRow(dst,originX-300,originY+462,18,103,g_q86_6ced24,F(const char*,info,20),5);
     int* p = (int*)(s + 316);
     for (int k = -114; k < 266; k += 19, p++) {
         int x = 0, y = k + 133;
@@ -5831,14 +5990,14 @@ extern "C" void __fastcall Stats_Draw(BYTE* s, void*, int a)
         }
         if (*p > 0 || k == 247) {
             sprintf(buf, "%4d", *p);
-            Text_Draw((int)(F(BYTE*, s, -52)), g_q86_6ced14 + x - 221, g_q86_6ced18 + y + 612, g_q86_6ced24, buf, 5, 0);
+            value(x - 221,y + 612,53,buf);
         }
     }
     int* q = (int*)(s + 396);
     for (int i = 0; i < 8; i++)
         if (q[i] > 0) {
             sprintf(buf, "%4d", q[i]);
-            Text_Draw((int)(F(BYTE*, s, -52)), g_q86_6ced14 + 181 * (i / 4) - 40, g_q86_6ced18 + 19 * (i % 4) + 499, g_q86_6ced24, buf, 5, 0);
+            value(181 * (i / 4) - 40,19 * (i % 4) + 499,53,buf);
         }
 }
 
@@ -6229,6 +6388,13 @@ extern "C" void __cdecl Shell_SetVideoMode(BYTE* world, int)
     case 304: sx = 1024; sy = 768; break;
     case 288: sx = 800; sy = 600; break;
     case 272: sx = 640; sy = 480; break;
+    }
+    if (sx==1600 && g_pApp && g_pApp->m_iniFile) {
+        int height=GetPrivateProfileIntA("ENV","NativePlayfieldHeight",0,g_pApp->m_iniFile);
+        if (height==1080 || height==1440 || height==1600 || height==2160) {
+            sx=height*4/3;
+            sy=height;
+        }
     }
     if (sx)
         MainWnd_SetVideoMode((BYTE*)g_q91_696750, 0, sx, sy, depth, (g_q91_69685c | (DWORD)Carat_ScreenFlags()) | 0x4000);
@@ -6968,12 +7134,11 @@ extern "C" int __fastcall Thunk52abf0(BYTE* s, void* d, int a0) { return q198_Dt
 
 extern "C" int __fastcall Lights_Add(unsigned* self, void*, const void* rec, int a, int fade);
 KING_VAR(BYTE*, g_q202_6ce520, 6ce520)
-struct Shell202_Light { BYTE b[104]; };
 // [FUN_50bcf0] adds the light l (by value) with a and b to the light list 6ce520, if there is one
-extern "C" void __cdecl Shell_AddLight(Shell202_Light l, int a, int b)
+extern "C" void __cdecl Shell_AddLight(SceneDeviceLight l, BYTE* renderer, const BYTE* source)
 {
     if (g_q202_6ce520)
-        Lights_Add((unsigned*)g_q202_6ce520, 0, &l, a, b);
+        Lights_Add((unsigned*)g_q202_6ce520, 0, &l, (int)renderer, (int)source);
 }
 
 // ---------------------------------------------------------------------------
@@ -7515,7 +7680,11 @@ static void Vd_Image(BYTE* self, int x, int y, BYTE* img)
 
 static void Vd_Text(BYTE* self, int x, int y, const char* text)
 {
-    Text_Draw((int)(F(BYTE*, self, -52)), x, y, g_vdFont, text, 4, 0);
+    BYTE* surface=F(BYTE*,self,-52);
+    if (company_panel::drawing)
+        StationRow(surface,x+2,y-17,19,0,g_vdFont,text,4);
+    else
+        Text_Draw((int)surface,x,y,g_vdFont,text,4,0);
 }
 
 static void Vd_Price(BYTE* self, int x, int y)
@@ -7523,7 +7692,16 @@ static void Vd_Price(BYTE* self, int x, int y)
     Vd_Image(self, x + 132, y + 20, F(BYTE*, self, 336));
     char buf[100];
     sprintf(buf, s_vd66c8cc, Vd_Int(F(double, self, 344)));
-    Vd_Text(self, x + 170, y + 75, buf);
+    // The reply is printed above the yellow rule (artwork row 76).
+    if (const auto* layout=company_panel::drawing) {
+        BYTE* surface=F(BYTE*,self,-52);
+        const int left=layout->x(x+145), right=layout->x(x+225);
+        if (!panel_text::DrawCell(surface,left,layout->y(y+54),right-left,
+                layout->size(20),buf,0xffffff,layout->size(16)))
+            StationRow(surface,x+185-Font_TextWidth(g_vdFont,0,buf)/2,
+                       y+54,20,0,g_vdFont,buf,4);
+    }
+    else Vd_Text(self,x+170,y+75,buf);
 }
 
 // waits: after 64b7e0 past +352 the state goes to 1 and control +320 is enabled
@@ -7551,6 +7729,8 @@ void __fastcall Dealer_Draw(BYTE* self, void*, BYTE* surface)
 {
     if (g_vd6ce4f4)
         Bitmap_Draw(F(BYTE*, g_vdView, 12), 0, 0, g_vd6ce4f4);
+    BYTE* dst=F(BYTE*,self,-52);
+    company_panel::Paint paint(self-64,dst,F(int,dst,116)==1);
     List_DrawAt(self, 0, (int)surface);
     int x = F(int, F(BYTE*, self, 288), 44);
     int y = F(int, F(BYTE*, self, 288), 48);
@@ -7567,7 +7747,8 @@ void __fastcall Dealer_Draw(BYTE* self, void*, BYTE* surface)
         break;
     case 3: {
         // the vehicle order: +12 count, +16 / +32 / +40 doubles, +48 a text
-        BYTE o[64];
+        BYTE o[72] = {};
+        static_assert(sizeof o > 68, "Vehicle order quote includes the slot flag at byte 68");
         char a;
         Vec_Construct((void**)o, 0, (int)&a);
         for (int k = 12; k <= 44; k += 4)
@@ -7694,6 +7875,22 @@ static int Sb_Car()
 
 extern "C" {
 
+// Project the checked equipment onto a caller-owned state table.
+void __cdecl Service_ReadSelection(BYTE* self, BYTE* st)
+{
+    F(int, st, 9 * 16) = 0;
+    for (int k = 0; k < 19; k++) {
+        BYTE* ctl = Sb_Ctl(self, 304, 2 * k + 217);
+        int on = F(DWORD, ctl, 284) >> 1 & 1;
+        int s = k_ssService[k][0];
+        if (k == 9 || k == 10) {
+            if (on)
+                F(int, st, s * 16) = k == 9 ? 1 : 2;
+        } else
+            F(int, st, s * 16) = on;
+    }
+}
+
 // [$L_5220c0] a button of the service screen (this = the screen + 64): service buttons 217..253 (even: take
 // off, odd: put on; 9 and 10 exclude each other) and refill buttons 257..269 change the total (+312); 255 / 271
 // select all; 2 closes; 279 pays: the repairs, the refills and the driver's cargo factor, if the money suffices
@@ -7780,17 +7977,7 @@ void __fastcall ServiceScreen_Command(BYTE* self, void*, int id)
     BYTE st[19 * 16];
     Ss_InitLights(st);
     Player_GetState((BYTE*)(Sb_Car()), st);
-    F(int, st, 9 * 16) = 0;
-    for (int k = 0; k < 19; k++) {
-        BYTE* ctl = Sb_Ctl(self, 304, 2 * k + 217);
-        int on = F(DWORD, ctl, 284) >> 1 & 1;
-        int s = k_ssService[k][0];
-        if (k == 9 || k == 10) {
-            if (on)
-                F(int, st, s * 16) = k == 9 ? 1 : 2;
-        } else
-            F(int, st, s * 16) = on;
-    }
+    Service_ReadSelection(self, st);
     Vehicle_SetTable516((BYTE*)(Sb_Car()), st);
     Car_ApplyPlayerSettings(F(BYTE*, g_ssGame, 616));
     float amount = 1.0f;
@@ -8799,6 +8986,7 @@ extern "C" DWORD* __cdecl Player_FirstEntry(DWORD* out, BYTE* p);
 extern "C" DWORD* __cdecl Player_NextEntry(DWORD* out, BYTE* p);
 extern "C" void FUN_569740(); KING_ALIAS("_FUN_569740", "_Messages_Get1288")
 extern "C" void __cdecl Surface_FillRect(BYTE* s, const int* r, DWORD color, int raw);
+extern "C" void __cdecl Surface_FillRectPixels(BYTE*,const int*,DWORD,int);
 extern "C" void FUN_50bda0(); KING_ALIAS("_FUN_50bda0", "_Surface_Copy16")
 
 static int Ve_Car()
@@ -8819,6 +9007,8 @@ static bool Ve_Class(int t)
 
 extern "C" {
 
+void __cdecl Notice_DrawPanelMessage(int left);
+
 // [$L_526c90] draws the vehicle exchange screen on surface: the player's vehicle value and load, the money
 // split bar, the other vehicles on offer (value bar, price, name) with the selected one (+968) remembered, and
 // whether exchanging is possible (control +304)
@@ -8826,33 +9016,87 @@ void __fastcall Exchange_Draw(BYTE* self, void*, BYTE* surface)
 {
     if (g_vd6ce4f4)
         Bitmap_Draw(F(BYTE*, g_vdView, 12), 0, 0, g_vd6ce4f4);
-    List_DrawAt(self, 0, (int)surface);
-    F(int, self, 972) = List_IndexOf300(F(BYTE*, self, 968), 0);
     BYTE* s = F(BYTE*, self, -52);
     int y = g_veY6ced10;
+    BYTE* ledger=nullptr;
+    const bool scaled=F(int,s,116)==1 && panel_text::EnhancedFontsEnabled();
+    if (scaled) {
+        ledger=Objects_Find("m_16\\f4ledger.txr");
+        if (!ledger) ledger=Objects_Find("m_15\\f4ledger.txr");
+    }
+    if (ledger) {
+        BYTE* root=F(BYTE*,s,96);
+        Notice_DrawPanelMessage(MulDiv(415,F(WORD,root ? root : s,2),768));
+    }
+    company_panel::Paint paint(self-64,s,y,scaled,false,ledger==nullptr);
+    panel_text::DrawCompanyControls(self, F(BYTE*, self, 968), surface, ledger!=nullptr);
+    F(int, self, 972) = List_IndexOf300(F(BYTE*, self, 968), 0);
+    if (ledger) {
+        int summary[]={16,358,362,498}, rows[]={88,524,338,744};
+        Image_DrawPart(s,ledger,summary,16,y+358);
+        Image_DrawPart(s,ledger,rows,88,y+524);
+    }
     BYTE info[192];
     Ai_GetPlayerData((BYTE*)(Ve_Car()), info);
-    char buf[48];
-    sprintf(buf, s_ve677a74, Vd_Int(F(double, info, 144)));
-    Text_Draw((int)s, 208, y + 496, g_vdFont, buf, 4, 0);
-    sprintf(buf, s_ve66c8cc, F(int, info, 52));
-    Text_Draw((int)s, 292, g_veY6ced10 + 496, g_vdFont, buf, 4, 0);
-    int bar1 = Vd_Int(Ve_Money() * g_ve64eac8 / F(double, info, 152));
-    int bar2 = Vd_Int((F(double, info, 144) - Ve_Money()) * g_ve64eac8 / F(double, info, 152));
-    int r[4];
-    r[0] = 32;
-    r[2] = bar1 + 32;
-    r[1] = g_veY6ced10 + 479;
-    r[3] = r[1] + 19;
-    Surface_FillRect(surface, r, 5, 0);
-    r[0] = r[0] + 172 - bar2;
-    r[2] = r[0] + bar2;
-    Surface_FillRect(surface, r, 6, 0);
-    sprintf(buf, s_ve677a74, Vd_Int(Ve_Money()));
-    Text_Draw((int)s, 35, g_veY6ced10 + 496, (BYTE*)Messages_Get1288(), buf, 5, 0);
-    sprintf(buf, s_ve677a74, Vd_Int(F(double, info, 144) - Ve_Money()));
-    int w = Font_TextWidth(g_vdFont, 0, buf);
-    Text_Draw((int)s, r[2] - w - 5, g_veY6ced10 + 496, (BYTE*)Messages_Get1288(), buf, 5, 0);
+    char buf[160];
+    double cash=Ve_Money(), total=F(double,info,144), vehicles=total-cash;
+    auto field=[&](int left,int top,int width,int height,const char* text,bool money) {
+        DWORD ink=money ? panel_text::moneyColor : 0xffffff;
+        if (!panel_text::DrawCell(s,left,y+top,width,height,text,ink))
+            Font_DrawText(s,left,y+top+height-2,width,g_vdFont,(const BYTE*)text,4,0);
+    };
+    auto amount=[&](double value,int left,int top,int width,int height) {
+        panel_money::Format(buf,value,true);
+        field(left,top,width,height,buf,true);
+    };
+    bool thinBar=ledger!=nullptr;
+    if (ledger) {
+        // Keep the original heading clearance below the 768-row reference size.
+        int amountTop=company_panel::drawing->height<768 ? 427 : 426;
+        amount(cash,33,amountTop,160,26);
+        amount(vehicles,197,amountTop,160,26);
+        amount(total,33,473,160,23);
+        sprintf(buf,s_ve66c8cc,F(int,info,52));
+        field(197,473,160,23,buf,false);
+    } else {
+        panel_money::Format(buf,total,false);
+        thinBar=panel_text::DrawCompanyValue(s,208,y+496,76,buf,panel_text::moneyColor);
+        if (!thinBar)
+            Text_Draw((int)s,208,y+496,g_vdFont,buf,4,0);
+        sprintf(buf,s_ve66c8cc,F(int,info,52));
+        if (!panel_text::DrawCompanyValue(s,292,y+496,51,buf,0xffffff))
+            Text_Draw((int)s,292,y+496,g_vdFont,buf,4,0);
+    }
+    double capital=F(double,info,152);
+    auto barWidth=[&](double value,int width) {
+        double fraction=capital>0 ? value/capital : 0;
+        return fraction>0 ? Vd_Int((fraction>1 ? 1 : fraction)*width) : 0;
+    };
+    int bar=ledger ? 326 : 172;
+    int start=32, right=start+bar;
+    int r[]={start,y+(thinBar ? 496 : 479),start+barWidth(cash,bar),y+498};
+    auto drawShare=[&](int color) {
+        if (ledger) {
+            const auto* layout=company_panel::drawing;
+            // Direct3D Clear excludes the bottom edge. Double the visible pixel
+            // height after rounding each edge and keep the bottom edge anchored.
+            int bottom=layout->y(y+452)-1;
+            int height=bottom-layout->y(y+449);
+            int pixels[]={layout->x(r[0]),bottom-2*height,layout->x(r[2]+1)-1,bottom};
+            Surface_FillRectPixels(surface,pixels,color,0);
+        } else Surface_FillRect(surface,r,color,0);
+    };
+    drawShare(5);
+    r[0]=right-barWidth(vehicles,bar); r[2]=right;
+    drawShare(6);
+    if (!ledger) {
+        panel_money::Format(buf,cash,false);
+        if (!panel_text::DrawCompanyValue(s,35,y+496,80,buf,panel_text::moneyColor))
+            Text_Draw((int)s,35,y+496,(BYTE*)Messages_Get1288(),buf,5,0);
+        panel_money::Format(buf,vehicles,false);
+        if (!panel_text::DrawCompanyValue(s,right-5,y+496,80,buf,panel_text::moneyColor,true))
+            Text_Draw((int)s,right-5-Font_TextWidth(g_vdFont,0,buf),y+496,(BYTE*)Messages_Get1288(),buf,5,0);
+    }
 
     int skip = List_IndexOf336(F(BYTE*, self, 968), 0);
     int it;
@@ -8877,11 +9121,18 @@ void __fastcall Exchange_Draw(BYTE* self, void*, BYTE* surface)
             q[0] = 89;
             q[1] = row + g_veY6ced10 + 545;
             q[3] = q[1] + 18;
-            q[2] = Vd_Int(F(double, info, 88) * g_ve64eac0 + g_ve64eab8);
+            q[2] = Vd_Int(F(double, info, 88) * (ledger ? 47 : g_ve64eac0) + g_ve64eab8);
             Surface_FillRect(s, q, 5, 0);
-            sprintf(buf, s_ve677a74, Vd_Int(F(double, info, 96)));
-            Text_Draw((int)s, 163, row + g_veY6ced10 + 563, g_vdFont, buf, 4, 0);
-            Text_Draw((int)s, 228, row + g_veY6ced10 + 563, g_vdFont, F(const char*, info, 20), 4, 0);
+            if (ledger) {
+                amount(F(double,info,96),139,545+row,107,19);
+                field(250,545+row,87,19,F(const char*,info,20),false);
+            } else {
+                panel_money::Format(buf,F(double,info,96),false);
+                if (!panel_text::DrawCompanyValue(s, 163, row + g_veY6ced10 + 563, 60, buf, panel_text::moneyColor))
+                    Text_Draw((int)s, 163, row + g_veY6ced10 + 563, g_vdFont, buf, 4, 0);
+                if (!panel_text::DrawCompanyValue(s, 228, row + g_veY6ced10 + 563, 109, F(const char*, info, 20), 0xffffff))
+                    Text_Draw((int)s, 228, row + g_veY6ced10 + 563, g_vdFont, F(const char*, info, 20), 4, 0);
+            }
         }
         int n;
         it = *(int*)Player_NextEntry((DWORD*)&n, (BYTE*)(Ve_Car()));
@@ -8889,7 +9140,7 @@ void __fastcall Exchange_Draw(BYTE* self, void*, BYTE* surface)
     F(int, F(BYTE*, self, 304), 40) = 1;
     Ai_GetPlayerData((BYTE*)(Ve_Car()), info);
     if ((DWORD)Player_Flags((BYTE*)(Ve_Car())) & 0x1000)
-        CallC(FUN_5b8980, surface, 31, g_veY6ced10 + 420, ((BYTE**)(char*)g_veImages6f2e38)[F(int, info, 56)], 0);
+        CallC(FUN_5b8980, surface, 31, g_veY6ced10 + (ledger ? 370 : 420), ((BYTE**)(char*)g_veImages6f2e38)[F(int, info, 56)], 0);
     if (!Ve_Class(F(int, info, 12))) {
         if (chosen == g_veNone68b990)
             return;
@@ -9634,12 +9885,12 @@ static void Fs_Amount(BYTE* surf, BYTE* font, double v, int y)
     for (char* p = buf; *p; p++)
         *p += (char)128;
     int w = Font_TextWidth(font, 0, buf);
-    Text_Draw((int)surf, g_fs6ced14 + 176 - w, g_fs6ced18 + y, font, buf, 0, 0);
+    StationRow(surf,F(WORD,surf,0)-225+176-w,g_fs6ced18+y,29,0,font,buf,0);
 }
 
-static void Fs_Text(BYTE* surf, int x, int y, const char* s)
+static void Fs_Text(BYTE* surf, int x, int top, int height, const char* s)
 {
-    Text_Draw((int)surf, g_fs6ced14 + x, g_fs6ced18 + y, g_fs6ced24, s, 0, 0);
+    StationRow(surf,F(WORD,surf,0)-225+x,g_fs6ced18+top,height,0,g_fs6ced24,s,0);
 }
 
 extern "C" {
@@ -9649,38 +9900,41 @@ extern "C" {
 // into +328, and when done fills the cab's tank (+16112), charges the player and closes the panel
 void __fastcall Station_Draw(BYTE* s, void*, int a)
 {
-    BYTE* font = Messages_GetIconFont();
     BYTE* surf = F(BYTE*, s, -52);
-    int rc[4];
-    rc[0] = g_fs6ced14 + 40;
-    rc[2] = (int)((F(double, s, 328) + F(double, s, 312)) * g_fs64e778 / F(double, s, 320) + rc[0]);
-    rc[1] = g_fs6ced18 + 645;
-    rc[3] = rc[1] + 9;
-    List_DrawAt(s, 0, a);
-    Surface_FillRect(surf, rc, 5, 0);
     BYTE m[48];
     Vec3 pos = F(Vec3, (BYTE*)SceneObj_Matrix1(F(BYTE*, g_fs6d2078, 616) + 16, 0, (Matrix*)m), 36);
-    Fs_Amount(surf, font, AI_BaseFactor(pos.x, pos.y, pos.z) * F(double, s, 328), 493);
-    Fs_Amount(surf, font, F(double, s, 328), 543);
-    Fs_Amount(surf, font, AI_BaseFactor(pos.x, pos.y, pos.z), 593);
-    Fs_Text(surf, 39, 675, &s_fs677a08);
-    char buf[32];
-    int n = (int)F(double, s, 320);
-    if (n < 10)
-        sprintf(buf, &s_fs677a00, n);
-    else if (F(double, s, 320) < g_fs64b6a0)
-        sprintf(buf, &s_fs6779f8, n);
-    else if (F(double, s, 320) < g_fs64b730)
-        sprintf(buf, &s_fs66efdc, n);
-    else
-        sprintf(buf, &s_fs66c8cc, n);
-    Fs_Text(surf, 135, 675, buf);
-    double v = F(short, s, 336) * F(double, s, 320) * g_fs64b5a0 - F(double, s, 312);
-    if (v > g_fs64b678) {
-        sprintf(buf, &s_fs6779f0, v);
-        Fs_Text(surf, 75, 724, buf);
-        sprintf(buf, &s_fs6779f0, AI_BaseFactor(pos.x, pos.y, pos.z) * v);
-        Fs_Text(surf, 155, 724, buf);
+    {
+        company_panel::Paint paint(s-64,surf,g_fs6ced18,F(int,surf,116)==1,true);
+        BYTE* font = Messages_GetIconFont();
+        int rc[4];
+        rc[0] = F(WORD,surf,0)-225+40;
+        rc[2] = (int)((F(double, s, 328) + F(double, s, 312)) * g_fs64e778 / F(double, s, 320) + rc[0]);
+        rc[1] = g_fs6ced18 + 645;
+        rc[3] = rc[1] + 9;
+        List_DrawAt(s, 0, a);
+        Surface_FillRect(surf, rc, 5, 0);
+        Fs_Amount(surf, font, AI_BaseFactor(pos.x, pos.y, pos.z) * F(double, s, 328), 465);
+        Fs_Amount(surf, font, F(double, s, 328), 515);
+        Fs_Amount(surf, font, AI_BaseFactor(pos.x, pos.y, pos.z), 565);
+        Fs_Text(surf, 39, 655, 29, &s_fs677a08);
+        char buf[32];
+        int n = (int)F(double, s, 320);
+        if (n < 10)
+            sprintf(buf, &s_fs677a00, n);
+        else if (F(double, s, 320) < g_fs64b6a0)
+            sprintf(buf, &s_fs6779f8, n);
+        else if (F(double, s, 320) < g_fs64b730)
+            sprintf(buf, &s_fs66efdc, n);
+        else
+            sprintf(buf, &s_fs66c8cc, n);
+        Fs_Text(surf, 135, 655, 29, buf);
+        double v = F(short, s, 336) * F(double, s, 320) * g_fs64b5a0 - F(double, s, 312);
+        if (v > g_fs64b678) {
+            sprintf(buf, &s_fs6779f0, v);
+            Fs_Text(surf, 75, 706, 18, buf);
+            sprintf(buf, &s_fs6779f0, AI_BaseFactor(pos.x, pos.y, pos.z) * v);
+            Fs_Text(surf, 155, 706, 18, buf);
+        }
     }
     if (!(F(double, s, 304) > g_fs64b678))
         return;
@@ -10709,6 +10963,7 @@ extern "C" {
 // counted in +4
 void __fastcall Map_BuildRoads(BYTE* s, void*)
 {
+    map_overlay::Configure();
     if (F(void*, s, 0))
     {
         operator delete(F(void*, s, 0));
@@ -10928,6 +11183,12 @@ static void Mp_Icon(const MpView& v, int x, int y, BYTE* img)
     CallC(Mp_Image, v.surf, x, y, img, 0);
 }
 
+static void Mp_Vehicle(const MpView& v, double x, double y, int inset, BYTE* image)
+{
+    if (!map_overlay::DrawVehicle(v.surf, x - inset, y - inset, image))
+        Mp_Icon(v, (int)x - inset, (int)y - inset, image);
+}
+
 static int Mp_Me()
 {
     int id;
@@ -10993,11 +11254,14 @@ void __fastcall Map_Draw(BYTE* m, void*, BYTE* surf, int mode)
         Window_DrawLine(surf, x1, y1, x0, y1, Pixel_Pack(0, 120, 255), 1);
         Window_DrawLine(surf, x0, y1, x0, y0, Pixel_Pack(0, 120, 255), 1);
     }
-    for (int i = 0; i < F(int, m, 4); i++)
-    {
-        BYTE* r = F(BYTE*, m, 0) + i * 40;
-        if (F(short, r, 36) || mp_6ced94)
-            Map_DrawLine((double*)r, 0, surf, v.s, v.s, v.ox, v.oy, mode);
+    if (!map_overlay::DrawRoads(surf, F(BYTE*, m, 0), F(int, m, 4), mp_6ced94 != 0,
+                                v.s, v.ox, v.oy, mode != 0)) {
+        for (int i = 0; i < F(int, m, 4); i++)
+        {
+            BYTE* r = F(BYTE*, m, 0) + i * 40;
+            if (F(short, r, 36) || mp_6ced94)
+                Map_DrawLine((double*)r, 0, surf, v.s, v.s, v.ox, v.oy, mode);
+        }
     }
     Device_WaitIdle();
     // presents
@@ -11165,15 +11429,15 @@ void __fastcall Map_Draw(BYTE* m, void*, BYTE* surf, int mode)
             continue;
         if (F(int, PD, 8) == 1)
         {
-            if (mp_6f3330)
-                Mp_Icon(v, x - 5, y - 5, mp_6f3330);
-            else
+            if (mp_6f3330) {
+                Mp_Vehicle(v, p[0] * v.s + v.ox, -p[1] * v.s + v.oy, 5, mp_6f3330);
+            } else
                 Window_DrawLine(surf, x, y, x + 3, y + 3, 4, 0);
             Mp_Label(v, x + 15, y, F(const char*, PD, 48));
         }
-        else if (mp_6f2df4)
-            Mp_Icon(v, x - 5, y - 5, mp_6f2df4);
-        else
+        else if (mp_6f2df4) {
+            Mp_Vehicle(v, p[0] * v.s + v.ox, -p[1] * v.s + v.oy, 5, mp_6f2df4);
+        } else
             Window_DrawLine(surf, x, y, x + 3, y + 3, 4, 0);
     }
     // the player's entries
@@ -11219,7 +11483,7 @@ void __fastcall Map_Draw(BYTE* m, void*, BYTE* surf, int mode)
     // the car
     v.oy = cp.y * v.s + v.oy;
     v.ox = cp.x * v.s + v.ox;
-    Mp_Icon(v, (int)(v.ox - mp_64b6d0), (int)(v.oy - mp_64b6d0), (&mp_6f2f0c)[phase + heading * 6]);
+    Mp_Vehicle(v, v.ox - mp_64b6d0, v.oy - mp_64b6d0, 0, (&mp_6f2f0c)[phase + heading * 6]);
     if (F(int, mp_6cec6c, 1316))
     {
         Ai_GetPlayerData((BYTE*)(Mp_Me()), PD);
@@ -11933,6 +12197,11 @@ static void Mr_Footer(BYTE* target)
     const char* text = (const char*)Table71e858_Get(74);
     int w = Font_TextWidth(mr_6ced24, 0, text);
     int x = ((int)F(WORD, target, 0) - w) / 2;
+    if (const auto* layout=company_panel::drawing) {
+        Font_DrawMessageAtScale(target,layout->x(x),F(WORD,target,2)-layout->size(30),w+1,
+                                mr_6ced24,(const BYTE*)text,5,0,layout->height/768.f);
+        return;
+    }
     Text_Draw((int)target, x, (int)F(WORD, target, 2) - 30, mr_6ced24, text, 5, 0);
 }
 
@@ -11946,6 +12215,8 @@ extern "C" void __fastcall Shell_ResultsDraw(BYTE* self, void*, BYTE* target)
     BYTE* bg = F(BYTE*, self, -52);
     int dx = ((int)F(WORD, F(BYTE*, self, 304), 20) - (int)F(WORD, bg, 0)) / 2;
     int dy = ((int)F(WORD, F(BYTE*, self, 304), 22) - (int)F(WORD, bg, 2)) / 2;
+    const bool scaled=F(int,bg,116)==1 && panel_text::EnhancedFontsEnabled();
+    company_panel::Paint paint(self-64,bg,scaled,0,true);
     int mode = F(int, self, 340);
     if ((mode <= 2 || mode == 5) && !F(int, gs_6cec6c, 1316)) {
         List_DrawAt(self, 0, (int)target);

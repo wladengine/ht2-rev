@@ -6,8 +6,12 @@
 
 #include "king.h"
 #include "outline_sphere.h"
+#include "scene_lights.h"
 #include "x87.h"
 #include <math.h>
+#include <array>
+#include <map>
+#include <string>
 
 #define F(type, p, off) (*(type*)((BYTE*)(p) + (off)))
 
@@ -1092,6 +1096,10 @@ extern "C" void FUN_5ae560(); KING_ALIAS("_FUN_5ae560", "@Render_CurrentFrame@8"
 extern "C" int __fastcall Volume_Contains(DWORD* s, void*, const float* p);
 extern "C" void FUN_5f88d0(); KING_ALIAS("_FUN_5f88d0", "@Volume_Contains@12")
 extern "C" void __fastcall Renderer_PushLight(BYTE* s, void*, const BYTE* l);
+extern "C" bool __fastcall Renderer_TryPushLight(BYTE* s, void*, const BYTE* l);
+extern "C" void Car_SubmitHeadlamps(BYTE*, BYTE*);
+extern "C" bool __cdecl Car_IsPlayerRoadProjector(const BYTE* source);
+extern "C" bool __cdecl Renderer_PushGlobalLight(BYTE* renderer, const BYTE* source, bool playerProjector);
 extern "C" void FUN_5ad180(); KING_ALIAS("_FUN_5ad180", "@Renderer_PushLight@12")
 extern "C" void __fastcall Render_PopLight(BYTE* self, void*, int unused);
 extern "C" void __fastcall Poly_BoundingSphere(BYTE* s, void*, float* out, const BYTE* v);
@@ -1180,12 +1188,36 @@ static int Sce_CurrentSlot(BYTE* s)
         n = F(int, s, 52);
     return n;
 }
+// TRUCKS.B3D stores distance chains inside each authored quality preset.
+// Only the first preset's inner sphere leads to the finest mesh reference.
+bool forceHighestVehicleLOD = false;
+bool forceHighestWorldLOD = false;
+
+static BYTE* NearestVehicleGeometry(BYTE* selector)
+{
+    if (!forceHighestVehicleLOD || F(int, selector, 52) == 0)
+        return nullptr;
+    const char* name = F(const char*, selector, 12);
+    if (!name || strcmp(name, "refer_GeometryKey"))
+        return nullptr;
+    BYTE* sphere = F(BYTE**, selector, 48)[0];
+    if (!sphere || F(int, sphere, 16) != 8 || F(int, sphere, 56) != 1 ||
+        F(BYTE*, sphere, 8) || F(int, sphere, 52) != 2)
+        return nullptr;
+    BYTE* mesh = F(BYTE**, sphere, 48)[0];
+    return mesh && F(int, mesh, 16) == 17 ? sphere : nullptr;
+}
+
 // [$L_5f9680]
 extern "C" int __fastcall Sce_5f9680(BYTE* s, void*, int a, int b, int c, int d)
 {
     if (!Obj_Flag0Clear(s, 0, a, b, c, d))
         return 0;
-    Slots_Call56(s, 0, Sce_CurrentSlot(s), a, b, c, d);
+    if (BYTE* sphere = NearestVehicleGeometry(s)) {
+        if (Obj_Flag0Clear(sphere, 0, a, b, c, d))
+            Slots_Call56(sphere, 0, 0, a, b, c, d);
+    } else
+        Slots_Call56(s, 0, Sce_CurrentSlot(s), a, b, c, d);
     return 1;
 }
 // [$L_5f9630]
@@ -1193,7 +1225,11 @@ extern "C" int __fastcall Sce_5f9630(BYTE* s, void*, int a, int b)
 {
     if (!Scene_TestInfo(s, 0, a, b))
         return 0;
-    Slots_Call48(s, 0, Sce_CurrentSlot(s), a, b);
+    if (BYTE* sphere = NearestVehicleGeometry(s)) {
+        if (Scene_TestInfo(sphere, 0, a, b))
+            Slots_Call48(sphere, 0, 0, a, b);
+    } else
+        Slots_Call48(s, 0, Sce_CurrentSlot(s), a, b);
     return 1;
 }
 
@@ -1208,14 +1244,99 @@ extern "C" int __fastcall Sce_5f48f0(BYTE* s, void*, int a, int b, int c, int d)
     return 1;
 }
 
+extern bool experimentalNightLighting;
+extern bool Car_ReplacesAuthoredHeadlamp(const BYTE* node);
+extern float stationLightScale;
+class StationLightGain {
+public:
+    explicit StationLightGain(BYTE* node) {
+        if (!experimentalNightLighting) return;
+        const char* name = F(const char*, node, 12);
+        if (!name || F(int, node, 56) != 2) return;
+        const bool floor = !_stricmp(name, "STOS_Floor");
+        const bool service = !_stricmp(name, "STOS_AllTree");
+        const bool pump = !_strnicmp(name, "lamp_benzo", 10);
+        const bool warehouse = !_strnicmp(name, "lamp_store", 10);
+        if (!(floor || service || pump || warehouse)) return;
+        light = node + 56;
+        strength = F(float, light, 40);
+        height = F(float, light, 12);
+        falloff = F(float, light, 36);
+        if (warehouse) {
+            F(float, light, 40) *= 1.35f;
+            return;
+        }
+        // Keep the authored horizontal layout. The fuel canopy supports
+        // reach 6.1 m. STOS_Floor is already mounted at 5.28 m.
+        F(float, light, 12) = pump ? 5.9f : 5.28f;
+        const float halfDistance = pump ? 4.f : 7.f;
+        F(float, light, 36) = 1.f / (halfDistance * halfDistance);
+        // Three overlapping fuel lamps share the illuminance under one canopy.
+        F(float, light, 40) *= stationLightScale * (pump ? .65f : 1.f);
+    }
+    ~StationLightGain() {
+        if (!light) return;
+        F(float, light, 40) = strength;
+        F(float, light, 12) = height;
+        F(float, light, 36) = falloff;
+    }
+private:
+    BYTE* light = nullptr;
+    float strength, height, falloff;
+};
+
 // [$L_5f39a0] slot 0; in state 1 (+140) with +136 then FUN_5ad180 of d with +56
 extern "C" int __fastcall Sce_5f39a0(BYTE* s, void*, int a, int b, int c, BYTE* d)
 {
     if (!Obj_Flag0Clear(s, 0, a, b, c, (int)d))
         return 0;
     Slots_Call56(s, 0, 0, a, b, c, (int)d);
-    if (F(int, s, 140) == 1 && F(int, s, 136))
-        Renderer_PushLight(d, 0, s + 56);
+    if (F(int, s, 140) == 1 && F(int, s, 136) && !Car_ReplacesAuthoredHeadlamp(s)) {
+        StationLightGain gain(s);
+        Renderer_PushGlobalLight(d, s + 56, Car_IsPlayerRoadProjector(s + 56));
+    }
+    return 1;
+}
+
+// Sector buildings can encode mesh variants as concentric inside/outside
+// switches. A matching named mesh in the next band identifies a replacement.
+// Keep the outer visibility cutoff and independent volume tests intact.
+static bool OnlyMeshNodes(BYTE* mesh)
+{
+    for (; mesh; mesh = F(BYTE*, mesh, 8))
+        if (F(int, mesh, 16) != 3 || (mesh[40] & 1))
+            return false;
+    return true;
+}
+
+static int DrawVolumeSlot(BYTE* s, const float* eye)
+{
+    if (Volume_Contains((DWORD*)(s + 56), 0, eye))
+        return 0;
+    if (!forceHighestWorldLOD || F(int, s, 56) != 1)
+        return 1;
+    while (F(int, s, 52) == 2) {
+        BYTE** slots = F(BYTE**, s, 48);
+        BYTE* mesh = slots[0];
+        BYTE* outer = slots[1];
+        if (!mesh || F(int, mesh, 16) != 3 || !F(const char*, mesh, 12) ||
+            !outer || F(int, outer, 16) != 8 || F(int, outer, 56) != 1 ||
+            F(int, outer, 52) != 2 || F(BYTE*, outer, 8) || (outer[40] & 1))
+            break;
+        BYTE* otherMesh = F(BYTE**, outer, 48)[0];
+        if (!otherMesh || F(int, otherMesh, 16) != 3 || !F(const char*, otherMesh, 12) ||
+            strcmp(F(const char*, mesh, 12), F(const char*, otherMesh, 12)))
+            break;
+        const float* innerShape = F(const float*, s, 64);
+        const float* outerShape = F(const float*, outer, 64);
+        if (memcmp(innerShape, outerShape, 3 * sizeof(float)) || !(outerShape[3] > innerShape[3]))
+            break;
+        if (!OnlyMeshNodes(mesh) || !OnlyMeshNodes(otherMesh))
+            break;
+        if (Volume_Contains((DWORD*)(outer + 56), 0, eye))
+            return 0;
+        s = outer;
+    }
     return 1;
 }
 
@@ -1226,7 +1347,7 @@ extern "C" int __fastcall Sce_5f8f70(BYTE* s, void*, int a, int b, int c, int d)
         return 0;
     BYTE loc[48];
     BYTE* r = CallC<BYTE*>(FUN_5ac2e0, loc, b);
-    int k = Volume_Contains((DWORD*)(s + 56), 0, (const float*)(r + 36)) ? 0 : 1;
+    int k = DrawVolumeSlot(s, (const float*)(r + 36));
     Slots_Call56(s, 0, k, a, b, c, d);
     return 1;
 }
@@ -1237,7 +1358,7 @@ extern "C" int __fastcall Sce_5f8f10(BYTE* s, void*, int a, BYTE* b)
     if (!Scene_TestInfo(s, 0, a, (int)b))
         return 0;
     int x = (int)Render_CurrentFrame(b, 0);
-    int k = Volume_Contains((DWORD*)(s + 56), 0, (const float*)x) ? 0 : 1;
+    int k = DrawVolumeSlot(s, (const float*)x);
     Slots_Call48(s, 0, k, a, (int)b);
     return 1;
 }
@@ -1262,10 +1383,13 @@ extern "C" int __fastcall Sce_5f3920(BYTE* s, void*, int a, BYTE* b)
         return 0;
     if (!Scene_TestInfo(s, 0, a, (int)b))
         return 0;
-    if (F(int, s, 136))
-        Renderer_PushLight(b, 0, s + 56);
+    bool pushed = false;
+    if (F(int, s, 136) && !Car_ReplacesAuthoredHeadlamp(s)) {
+        StationLightGain gain(s);
+        pushed = Renderer_TryPushLight(b, nullptr, s + 56);
+    }
     Slots_Call48(s, 0, 0, a, (int)b);
-    if (F(int, s, 136))
+    if (pushed)
         Render_PopLight(b, 0, (int)(s + 56));
     return 1;
 }
@@ -2285,6 +2409,102 @@ extern "C" int __fastcall SceneNode5f9b00_Hit(BYTE* s, void*, int flags, BYTE* r
 
 // [FUN_5f9d20] draws reference node s for (a1, matrix m, a3, view b) when its test passes: the referred object
 // (+64) draws with vtbl+56, in the space of node +68 when there is one (m moved into it for the call); its result
+// Sector models carry the dispatch trigger or the authored warehouse lamps.
+// Inspect the loaded subtree once, including facilities with both features.
+extern "C" BYTE* __cdecl Scene_FindObject(BYTE*, const char*);
+extern "C" BYTE* __fastcall Light_Init(BYTE*, void*);
+KING_VAR(BYTE*, facilityWeather, 6f33ac)
+
+enum FacilityFeature { WarehouseApron = 1, DispatchDesk = 2 };
+static std::map<std::string, unsigned> facilityModels;
+static bool IsStoreModel(const char* name)
+{
+    return name && (!strncmp(name, "store_", 6) || !strncmp(name, "info_store_", 11));
+}
+
+static float FacilityGain()
+{
+    if (!facilityWeather) return 0;
+    const float hour = (float)F(double, facilityWeather, 88);
+    float gain = hour < 12 ? (7 - hour) * 0.5f : (hour - 18) * 0.5f;
+    return gain <= 0 ? 0 : 0.90f * (gain > 1 ? 1 : gain);
+}
+
+static void SubmitFixture(BYTE* renderer, const std::array<float, 4>& key,
+                          float x, float y, float z, float halfDistance, float gain)
+{
+    // Stable storage for the device's per-source fade state across frames.
+    static std::map<std::array<float, 4>, std::array<DWORD, 20>> records;
+    BYTE* light = (BYTE*)records[key].data();
+    if (!F(int, light, 0)) {
+        Light_Init(light, nullptr);
+        F(int, light, 0) = 2;
+        F(float, light, 56) = 0.84f;
+        F(float, light, 60) = 0.64f;
+    }
+    F(float, light, 36) = 1.0f / (halfDistance * halfDistance);
+    F(float, light, 4) = x;
+    F(float, light, 8) = y;
+    F(float, light, 12) = z;
+    F(float, light, 40) = gain;
+    Renderer_PushGlobalLight(renderer, light, false);
+}
+
+static void SubmitBuildingFixtures(BYTE* renderer, BYTE* reference)
+{
+    const char* model = F(const char*, reference, 12);
+    if (model && (!strcmp(model, "AnmObj0201") || !strcmp(model, "AnmObj0202"))) {
+        const float gain = FacilityGain();
+        if (gain <= 0) return;
+        const float* world = (const float*)(renderer + 5216 + 48 * F(int, renderer, 8236));
+        // One short-range pool just outside each long facade.
+        for (int side : {-1, 1})
+            SubmitFixture(renderer, {world[9],world[10],world[11],float(5+side)},
+                          0.f, 1.95f*side, 2.f, 3.5f, .32f*gain);
+        return;
+    }
+    if (!IsStoreModel(model)) return;
+    const auto it = facilityModels.find(model);
+    if (it == facilityModels.end() || !it->second) return;
+    const float gain = FacilityGain();
+    if (gain <= 0) return;
+    const float* world = (const float*)(renderer + 5216 + 48 * F(int, renderer, 8236));
+    if (it->second & WarehouseApron) {
+        SubmitFixture(renderer, {world[9],world[10],world[11],0}, -8,-20,7,17,gain);
+        SubmitFixture(renderer, {world[9],world[10],world[11],1}, 24,-23,7,17,gain);
+    }
+    if (it->second & DispatchDesk)
+        SubmitFixture(renderer, {world[9],world[10],world[11],2}, 14,-4,5,12,gain);
+}
+
+extern "C" void Ai_VisitMarketBays(const float*, void*, void (*)(void*, float, float, float, float));
+struct MarketLighting { BYTE* renderer; float gain; const float* camera; };
+static void SubmitBay(void* context, float x, float y, float z, float spacing)
+{
+    MarketLighting* lights = (MarketLighting*)context;
+    const float dx = x - lights->camera[0], dy = y - lights->camera[1];
+    // Match the broad-phase radius in Ai_VisitMarketBays. Keep full
+    // exposure close up and reach zero continuously before removal.
+    const float distance = sqrtf(dx*dx + dy*dy);
+    const float t = distance < 180.f ? 1.f : (250.f-distance)/70.f;
+    const float extra = spacing > 30.f ? spacing-30.f : 0.f;
+    SubmitFixture(lights->renderer, {x,y,z,3}, x+3,y-5,z+7+.15f*extra,15+.5f*extra,
+                  lights->gain * t*t*(3.f-2.f*t));
+}
+
+// Lights_Add snapshots this during the synchronous market-only submission pass.
+bool submittingMarketBays = false;
+
+extern "C" void SubmitMarketLighting(BYTE* renderer, const float* camera)
+{
+    if (!experimentalNightLighting) return;
+    MarketLighting lights = {renderer, FacilityGain(), camera};
+    if (lights.gain <= 0) return;
+    submittingMarketBays = true;
+    Ai_VisitMarketBays(camera, &lights, SubmitBay);
+    submittingMarketBays = false;
+}
+
 extern "C" int __fastcall SceneNode5f9d20_Draw(BYTE* s, void*, void* a1, BYTE* m, BYTE* a3, BYTE* b)
 {
     BYTE w1[48], saved[48], t[48];
@@ -2298,6 +2518,10 @@ extern "C" int __fastcall SceneNode5f9d20_Draw(BYTE* s, void*, void* a1, BYTE* m
         BYTE* w = (BYTE*)Node_GetWorld(n, 0, w1);
         Render_PushMatrix(b, 0, w1, (int)w);
         memcpy(m, CallC<BYTE*>(FUN_5aba40, t, w1, a3), 48);
+    }
+    if (experimentalNightLighting) {
+        Car_SubmitHeadlamps(b, s);
+        SubmitBuildingFixtures(b, F(BYTE*, s, 64));
     }
     int r = CallVirt<int>(F(BYTE*, s, 64), 56, a1, m, a3, b);
     if (F(BYTE*, s, 68))
@@ -4337,6 +4561,15 @@ int __fastcall Lod_Draw(BYTE* s, void*, int a, BYTE* v)
     }
     if (i < 0 || i >= n)
         return 0;
+    // Mode 2 selects by a signed plane and can switch at a portal.
+    if (forceHighestWorldLOD && n > 1 && (mode == 0 || mode == 1)) {
+        int nearSlot = mode == 1 ? n - 1 : 0;
+        BYTE** slots = F(BYTE**, s, 48);
+        if (slots[i] && slots[nearSlot]) {
+            Slots_Call48(s, 0, nearSlot, a, (int)v);
+            return 1;
+        }
+    }
     if (!(s[60] & 1))
     {
         Slots_Call48(s, 0, i, a, (int)v);
@@ -5437,7 +5670,13 @@ BYTE* __cdecl Scene_ReadNode(FILE* f, int c, int* kind, int a, int b, const char
     }
     if (!o)
         return 0;
-    return Nr_Finish(o, c, f, a, b, 0);
+    o = Nr_Finish(o, c, f, a, b, 0);
+    if (k == 5 && o && IsStoreModel(F(const char*, o, 12))) {
+        const unsigned yard = Scene_FindObject(o, "lamp_store1") ? WarehouseApron : 0;
+        const unsigned kiosk = Scene_FindObject(o, "info_00") ? DispatchDesk : 0;
+        facilityModels[F(const char*, o, 12)] = yard | kiosk;
+    }
+    return o;
 }
 
 } // extern "C"
@@ -5890,11 +6129,13 @@ int __fastcall MeshObject_Draw(BYTE* self, void*, DWORD flags, BYTE* r)
             }
             F(int, r, 8316 + k * 4) += F(WORD, self, 52);
             F(int, r, 8348)++;
+            MeshLightScope meshLights(r, (const float*)(self + 20));
             Mesh_Draw(r, self + 60, mats + F(WORD, self, 98) * 124, &up, 4);
             return 1;
         }
     }
 parts:
+    MeshLightScope meshLights(r, (const float*)(self + 20));
     F(int, r, 8280) += F(WORD, self, 52);
     F(int, r, 8252) = F(int, self, 48);
     F(int, r, 8448) = Render_ClipSphere(r, 0, (const float*)(self + 20));

@@ -5,7 +5,16 @@
 
 #define _CRT_SECURE_NO_WARNINGS
 #include <string.h>
+#include <vector>
+#include <queue>
+#include <functional>
+#include <algorithm>
+#include "kiosk_hires.h"
 #include "road.h"
+#include "freight_gears.h"
+#include "freight_admission.h"
+#include "../truck/traffic_motion.h"
+#include "../truck/car.h"
 #include "x87.h"
 
 #define F(type, p, off) (*(type*)((BYTE*)(p) + (off)))
@@ -374,6 +383,22 @@ extern "C" int* __cdecl Town_ResolveRoadNodeId(int* out, BYTE* town)
         }
     *out = -1;
     return out;
+}
+
+// Horizontal distance from a world position to a mapped settlement centre.
+double SettlementDistanceSquared(float x, float y)
+{
+    double nearest = 1.e30;
+    for (void** town = g_towns; town != g_townsEnd; ++town) {
+        int node;
+        Town_ResolveRoadNodeId(&node, (BYTE*)*town);
+        if (!ValidNode(node) || !g_roadNodes[node]) continue;
+        const DVec3& at = F(DVec3, g_roadNodes[node], 48);
+        const double dx = at.x - x, dy = at.y - y;
+        const double squared = dx*dx + dy*dy;
+        if (squared < nearest) nearest = squared;
+    }
+    return nearest;
 }
 
 extern "C" void __cdecl Cars_CheckCount()
@@ -886,15 +911,12 @@ extern "C" double __cdecl PlayerNodes_MinDistance(const int* const* node, const 
     return best;
 }
 
-// a trading truck (kind 2) waiting in a town without orders
+// Independent trader with a vehicle and no employees. Cargo and location do not enter this test.
 extern "C" bool __cdecl Player_WaitsInTown(BYTE* p)
 {
     if (!F(void*, p, 508) || F(void*, p, 168) != g_players || F(void*, p, 152) != F(void*, p, 156))
         return false;
-    int kind = F(int, p, 84);
-    if (kind == 1 || kind != 2)
-        return false;
-    return F(int, p, 92) != 257;
+    return F(int, p, 84) == 2 && F(int, p, 92) != 257;
 }
 
 extern "C" bool __cdecl Player_WaitsInTown2(BYTE* p) { return Player_WaitsInTown(p); }
@@ -2884,6 +2906,46 @@ extern "C" void __cdecl Towns_MarkNodes()
     }
 }
 
+// Only normal numbered market bays receive site lighting. Bits 0 and 1
+// change with occupancy. Other bits designate special-purpose locations.
+static bool MarketLightPosition(BYTE* bay, Vec3f& pos)
+{
+    const int node = F(int, bay, 0);
+    if ((F(unsigned, bay, 4) & ~3u) || !ValidNode(node)) return false;
+    const char* name = Node_Name(node);
+    if (!name || strncmp(name, "node_car_", 9)) return false;
+    Node_Position(&pos, node);
+    return true;
+}
+
+extern "C" void Ai_VisitMarketBays(const float* camera, void* context,
+                                   void (*visit)(void*, float, float, float, float))
+{
+    for (void** p = g_68cc98; p != g_68cc9c; ++p) {
+        BYTE* market = (BYTE*)*p;
+        if (F(int, market, 24) < 0) continue;
+        BYTE* first = F(BYTE*, market, 28);
+        BYTE* end = F(BYTE*, market, 32);
+        for (BYTE* bay = first; bay != end; bay += 36) {
+            Vec3f pos;
+            if (!MarketLightPosition(bay, pos)) continue;
+            const float dx = pos.x-camera[0], dy = pos.y-camera[1];
+            if (dx*dx + dy*dy >= 250.f * 250.f) continue;
+            // Keep separate clusters across a junction independent.
+            float nearest2 = 64.f * 64.f;
+            for (BYTE* other = first; other != end; other += 36) {
+                Vec3f q;
+                if (other == bay || !MarketLightPosition(other, q)) continue;
+                const float x = q.x-pos.x, y = q.y-pos.y;
+                const float d2 = x*x + y*y;
+                if (d2 < nearest2) nearest2 = d2;
+            }
+            const float spacing = nearest2 < 64.f * 64.f ? sqrtf(nearest2) : 0.f;
+            visit(context, pos.x, pos.y, pos.z, spacing);
+        }
+    }
+}
+
 // the parking places' nodes
 extern "C" void __cdecl Parkings_MarkNodes()
 {
@@ -4635,8 +4697,7 @@ BYTE** __cdecl Pick_RandomNodeB(BYTE** out, BYTE* first, BYTE* last, int unused,
 {
     DWORD v[3] = {0, 0, 0};
     for (BYTE* it = first; it != last; it = *(BYTE**)it) {
-        int k = F(int, it, 100);
-        if (k != 256 && k != 257 && Player_WaitsInTown(it + 8))
+        if (Player_FreeTrader(it))
             PtrVec_Push(v, FUN_45dde0, it);
     }
     *out = PickRandom(v, last, rng);
@@ -6585,14 +6646,38 @@ extern "C" void __cdecl Messages_AddNumbered(int n)
     Messages_Add(buf);
 }
 
+// A real place change can supply the requested reminder before the first
+// free notice frame after restoring a campaign.
+static bool pendingPlaceNotice;
+
+extern "C" void __cdecl Messages_RequestPlaceOnLoad(bool savedCampaign)
+{
+    pendingPlaceNotice = savedCampaign;
+}
 // [FUN_427ee0] notes the time and shows the message of a numbered id on screen
 extern "C" void __cdecl Messages_ShowNumbered(int n)
 {
     char buf[128];
+    pendingPlaceNotice = false;
     g_time68d1b8 = Ai_Clock();
     sprintf(buf, s_fmt66daa8, n);
     sprintf(buf, s_fmt66d9c4, Message_Text(buf));
     displayScreenMessage(buf);
+}
+
+extern "C" void __cdecl Ai_GetPlayerData(BYTE*, BYTE*);
+extern "C" void __cdecl Messages_TryRestoredPlace()
+{
+    if (!pendingPlaceNotice) return;
+    int id;
+    BYTE* driver = (BYTE*)*Player_FromId(&id);
+    if (!driver || driver == (BYTE*)g_players) return;
+    pendingPlaceNotice = false;
+    BYTE data[256];
+    Ai_GetPlayerData(driver,data);
+    int place = F(int,data,76);
+    if (data[136] && place >= 0)
+        Messages_ShowNumbered(place < 10 ? place : 9);
 }
 
 // [FUN_42db90] frees the list at 68b99c: each node's buffer, then the nodes (12 bytes)
@@ -8225,6 +8310,56 @@ extern "C" void __cdecl Player_GrantLicences(BYTE* p, double delay, int count);
 extern "C" void FUN_4774e0(); KING_ALIAS("_FUN_4774e0", "_Player_GrantLicences")    // licence expiry times (recipient, lifetime, count)
 extern "C" void __cdecl Ai_MaybeGrantDeliveryLicence(BYTE* driver);
 extern "C" void FUN_429850(); KING_ALIAS("_FUN_429850", "_Ai_MaybeGrantDeliveryLicence")
+bool gradualFreightRivals = false;
+extern "C" int __fastcall Position_Equals(const PositionId*, void*, const PositionId*);
+
+static bool IsCompetitiveFreight(BYTE* goods)
+{
+    return goods && F(int, goods, 104) == 1 && !(g_68ccb8[F(int, goods, 0) * 104 + 48] & 4);
+}
+
+// merchandise.sch uses bit 3 for passenger-car consignments and bit 4 for trucks.
+static bool FreightChassisAccepts(BYTE* driver,BYTE* goods)
+{
+    BYTE* cab = F(BYTE*,driver,516);
+    if (!cab) return false;
+    int id = F(int,cab,4);
+    if (id<0 || id>=g_vehiclesEnd-g_vehicles || !g_vehicles[id]) return false;
+    int vehicleKind = F(int,g_vehicles[id],32);
+    unsigned flags = F(BYTE,g_68ccb8 + F(int,goods,0)*104,48);
+    return (vehicleKind==1 && (flags&8)) || (vehicleKind==2 && (flags&16));
+}
+
+static bool SameFreightWindow(BYTE* goods)
+{
+    const auto& w=freight_admission::Current();
+    return goods && w.sourceTown>=0 && F(int,goods,16)==w.sourceTown &&
+        F(int,goods,0)==w.cargo && F(int,goods,12)==w.destination && F(double,goods,80)==w.pickup;
+}
+static void SeedFreightStart(int human,double age);
+
+// The race place and payout logic use the driver's first active consignment.
+static void RegisterFreightCarrier(BYTE* driver, BYTE* goods)
+{
+    if (F(int, driver, 92) != 2 || F(int, driver, 100) != 4 || F(BYTE, driver, 496))
+        return;
+    BYTE* own = (BYTE*)Player_FirstGoods(driver + 8);
+    if (!own || F(int, own, 104) != 1 || F(int, own, 0) != F(int, goods, 0) ||
+        F(int, own, 12) != F(int, goods, 12) ||
+        !Position_Equals((PositionId*)(own + 24), 0, (PositionId*)(goods + 24)))
+        return;
+    unsigned field = (g_68a984 - g_68a980) + g_68d164;
+    if (field >= 7)
+        return;
+    if (!FreightChassisAccepts(driver,goods)) return;
+    if (SameFreightWindow(goods) && F(double,own,80)>=freight_admission::Current().closes) return;
+    Player_MarkListed(driver);
+    Ai_UpdateAdvancementRegular(driver + 8, F(PositionId, driver, 40));
+    // Legacy withdrawals decrement this unsigned counter even in a small field.
+    if (g_68d15c < field + 1)
+        g_68d15c = field + 1;
+}
+
 extern "C" void __cdecl Ai_AddCompetitor();
 extern "C" void FUN_4262a0(); KING_ALIAS("_FUN_4262a0", "_Ai_AddCompetitor")    // adds a competitor
 extern "C" void FUN_457a40(); KING_ALIAS("_FUN_457a40", "_Orders_FindEqual")    // finds an order equal to one passed by value (first, last, order144)
@@ -8479,7 +8614,19 @@ extern "C" int __cdecl Ai_LoadOrder(BYTE* player, int townId, unsigned orderid, 
         Order_Destroy(order);
     }
 
-    if (Player_IsHuman(player)) {
+    if (Player_IsHuman(player) && gradualFreightRivals && !g_68d188) {
+        BYTE* primary = (BYTE*)Player_FirstGoods(player+8);
+        bool newStart = tmpl && *quantity>0 && IsCompetitiveFreight(primary) && !SameFreightWindow(primary) &&
+            F(int,primary,16)==town && F(int,primary,0)==F(int,tmpl,0) &&
+            F(int,primary,12)==F(int,tmpl,12) && F(double,primary,80)==Ai_Clock();
+        if (newStart)
+            freight_admission::Current() = {town,(int)orderid,F(int,primary,0),F(int,primary,12),
+                                           F(double,primary,80),F(double,tmpl,16)};
+        Ai_AddCompetitor();
+        if (newStart)
+            SeedFreightStart((int)player,freight_admission::AgeFraction(town,orderid,
+                int(tmpl==F(BYTE*,entry,12)),Ai_Clock(),freight_admission::Current().closes));
+    } else if (Player_IsHuman(player)) {
         unsigned n = g_68a984 - g_68a980;
         while (n + g_68d164 < g_68d160) {
             unsigned before = n;
@@ -8916,12 +9063,14 @@ extern "C" BYTE* __cdecl Ai_ReadAmbush(void* reader, StrRef h)
 
 extern "C" void FUN_43bf10(); KING_ALIAS("_FUN_43bf10", "_Ai_AdvancePlayerPosition")    // a player's next position (out, player, PositionId32, double*, int)
 extern "C" PositionId* __cdecl Ai_GetNoncontradictoryPosition(PositionId* out, BYTE* player);
+extern "C" bool __cdecl Ai_UsesRoadTraffic(BYTE* player);
 extern "C" void FUN_4376a0(); KING_ALIAS("_FUN_4376a0", "_Ai_GetNoncontradictoryPosition")    // a player's position (out, player)
 extern "C" void __fastcall Entry32Vec_InsertAux(BYTE** v, void*, BYTE* pos, const DWORD* x);
 extern "C" void FUN_456ea0(); KING_ALIAS("_FUN_456ea0", "@Entry32Vec_InsertAux@16")    // vector<32-byte entry>::insert_aux (thiscall pos, x)
 extern "C" void FUN_45e2a0(); KING_ALIAS("_FUN_45e2a0", "_IntroSort_ByKey")    // introsort loop of entries (first, last, 0, depth, cmp)
 extern "C" void FUN_45e370(); KING_ALIAS("_FUN_45e370", "_Entries32_FinalSort")    // final insertion sort of entries (first, last, cmp)
 extern "C" void __cdecl Vehicle_LoadResource(int id);
+extern "C" void __cdecl Vehicle_AlignRoadBody(int id, BYTE* player, int lane, bool initial);
 extern "C" int __cdecl Vehicle_HasUnloadedResourceTableFlag(int id);
 extern "C" int __cdecl Vehicle_HasReachedDeadline(int id);
 extern "C" void __cdecl Vehicle_Release(int id);
@@ -8930,11 +9079,11 @@ extern "C" int* __cdecl Player_CarId(int* out);
 extern "C" void __cdecl LoadEntry_CopyConstruct(DWORD* d, const DWORD* s);
 extern "C" void __fastcall Vec32_Free(void* s, void*);
 extern "C" void FUN_44b0b0(); KING_ALIAS("_FUN_44b0b0", "@Vec32_Free@8")
-KING_VAR(int, g_loadTick68d13c, 68d13c)
-KING_VAR(int, g_loadCount68d1b4, 68d1b4)
-KING_VAR(double, g_loadRadius68d128, 68d128)
-KING_VAR(BYTE, g_loadDone68d130, 68d130)
-KING_VAR(BYTE, g_loadNear68d138, 68d138)
+KING_VAR(int, g_vehicleResourceScanCounter, 68d13c)
+KING_VAR(int, g_vehicleResourceScanCount, 68d1b4)
+KING_VAR(double, g_vehicleResourceRetentionRadius, 68d128)
+KING_VAR(BYTE, g_vehicleResourcesInitialized, 68d130)
+KING_VAR(BYTE, g_limitResourceLoadsNearJam, 68d138)
 KING_VAR(int, g_wayPoints67b2b8, 67b2b8)
 
 static const char s_xLoadEntities[] = "xLoadEntities()";
@@ -8978,14 +9127,15 @@ static int s_noVehicle = -1;
 extern "C" void __cdecl Ai_LoadEntities()
 {
     Trace_EnterBuffered(s_xLoadEntities);
-    if (++g_loadTick68d13c > 8)
-        g_loadTick68d13c = 0;
-    else if (g_loadTick68d13c != 0) {
+    constexpr int resourceScanInterval = 9;
+    if (++g_vehicleResourceScanCounter >= resourceScanInterval)
+        g_vehicleResourceScanCounter = 0;
+    else if (g_vehicleResourceScanCounter != 0) {
         Buf_Append(&g_trace, 0, g_tagMpl, 8);
         Buf_AppendString(&g_trace, 0, s_xLoadEntities);
         return;
     }
-    g_loadCount68d1b4++;
+    g_vehicleResourceScanCount++;
     BYTE* v[3];
     char alloc;
     Vec_Construct((void**)v, 0, (int)&alloc);
@@ -9058,7 +9208,7 @@ extern "C" void __cdecl Ai_LoadEntities()
             w = w * 0.7;
         if (F(DWORD, AI_ListData(it), 88) & 0x80000)
             w = w * 1.05;
-        if (g_loadNear68d138) {
+        if (g_limitResourceLoadsNearJam) {
             int veh = F(int, AI_ListData(it), 76);
             if (!(veh != -1 && Vehicle_Exists(veh) && !(dist > 450.0)) && !Player_RefreshFlagsAndGetRacerByte(it)) {
                 int cur;
@@ -9154,7 +9304,7 @@ extern "C" void __cdecl Ai_LoadEntities()
         int veh = Entry_Vehicle(e);
         if (veh != -1 && Vehicle_Exists(veh))
             continue;
-        if (!(e->dist > g_loadRadius68d128))
+        if (!(e->dist > g_vehicleResourceRetentionRadius))
             continue;
         for (;;) {
             if (Vehicle_HasReachedDeadline(Entry_Vehicle(e)))
@@ -9163,7 +9313,7 @@ extern "C" void __cdecl Ai_LoadEntities()
                 if (last <= e)
                     goto done;
                 int lv = Entry_Vehicle(last);
-                if (lv != -1 && Vehicle_Exists(lv) && last->dist > g_loadRadius68d128)
+                if (lv != -1 && Vehicle_Exists(lv) && last->dist > g_vehicleResourceRetentionRadius)
                     break;
                 last--;
             }
@@ -9176,16 +9326,33 @@ extern "C" void __cdecl Ai_LoadEntities()
         if (veh == -1)
             continue;
         if (e->player != (BYTE*)g_players) {
-            BYTE pos[32];
-            PositionId* pp = Ai_GetNoncontradictoryPosition((PositionId*)pos, e->player);
-            Player_SetPosition(e->player + 8, 0, pp);
+            const PositionId previous = F(PositionId, e->player, 40);
+            PositionId placement;
+            Ai_GetNoncontradictoryPosition(&placement, e->player);
+            Player_SetPosition(e->player + 8, 0, &placement);
+            // A streaming traffic car has a cached road matrix from its last
+            // movement event. Update it before construction if spacing moved
+            // the car. Initial world loading restores its own placement.
+            if (g_vehicleResourcesInitialized && Ai_UsesRoadTraffic(e->player) &&
+                memcmp(&previous, &placement, sizeof(placement)) != 0)
+                Ai_PlayerEvent(e->player, 4, 0);
         }
-        Vehicle_LoadResource(Entry_Vehicle(e));
+        veh = Entry_Vehicle(e);
+        const bool traffic = e->player != (BYTE*)g_players && Ai_UsesRoadTraffic(e->player);
+        // A freshly loaded offscreen driver can have a saved lane before the
+        // first streaming pass. Ordinary 8.1 records start with sentinel 4096.
+        const bool streaming = traffic && (g_vehicleResourcesInitialized || F(int, e->player, 884) != 4096);
+        const int occupiedLane = streaming ? F(int, e->player, 884) : -1;
+        Vehicle_LoadResource(veh);
+        if (streaming)
+            Vehicle_AlignRoadBody(veh, e->player, occupiedLane, !g_vehicleResourcesInitialized);
     }
 done:
-    F(DWORD, &g_loadRadius68d128, 0) = 0;
-    F(DWORD, &g_loadRadius68d128, 4) = 1080213504;
-    g_loadDone68d130 = 1;
+    // This is the resource allocator's protected distance, in metres.
+    g_vehicleResourceRetentionRadius = 150.0;
+    if (!g_vehicleResourcesInitialized)
+        traffic_motion::DiscardUnloaded();
+    g_vehicleResourcesInitialized = 1;
     if (v[2] != v[0])
         Ai_PoolFree(v[0], v[2] - v[0]);
     Trace_Tag((const DWORD*)g_tagMpl);
@@ -10828,6 +10995,9 @@ KING_VAR(AsmLabel, g_positionText77e6e0, 77e6e0)
 
 static const char s_getNoncontradictoryPositionLong[] = "getNoncontradictoryPositionLong(PlayerId player)";
 
+extern "C" bool __cdecl Traffic_ClearOfLoadingLane(BYTE* other, int lane, double width);
+extern "C" bool __cdecl Traffic_ClearLongitudinally(BYTE* player, BYTE* other, PositionId pos);
+
 // [FUN_4376a0] getNoncontradictoryPositionLong: a computer player's position, pushed along its road away
 // from the other players within 160 (pairs closer than 20 repel, with a little jitter; up to 256 rounds)
 extern "C" PositionId* __cdecl Ai_GetNoncontradictoryPosition(PositionId* out, BYTE* player)
@@ -10850,6 +11020,21 @@ extern "C" PositionId* __cdecl Ai_GetNoncontradictoryPosition(PositionId* out, B
     static BYTE* nodes[512];
     static DVec3 points[512];
     static PositionId posids[512];
+    int loadingLane = F(int, player, 884);
+    double laneWidth = 0;
+    int laneCount = 0;
+    if (g_vehicleResourcesInitialized && pos.road >= 0 && loadingLane >= 0 && loadingLane != 4096 &&
+        Ai_UsesRoadTraffic(player)) {
+        RoomInfo info = {};
+        Road_GetRoadParameters(pos, &info);
+        double halfRoad = F(double, &info, 8) * 0.5;
+        laneCount = (int)((halfRoad + 1.75) / 3.5);
+        if (laneCount > 1 && loadingLane < laneCount)
+            laneWidth = halfRoad / laneCount;
+    }
+    bool adjacentOnly = laneWidth > 0;
+    bool adjacentSeen = false;
+    bool otherPairsClear = false;
     unsigned n = 0;
     int self = -1;
     for (BYTE* it = *(BYTE**)g_players; it != (BYTE*)g_players; it = *(BYTE**)it) {
@@ -10868,7 +11053,16 @@ extern "C" PositionId* __cdecl Ai_GetNoncontradictoryPosition(PositionId* out, B
             DVec3 q, v;
             Road_PointOf(&q, p);
             Vec_Diff(&v, &q, &c);
-            if (x87_sqrt((v.x * v.x + v.y * v.y) + v.z * v.z) < 160.0) {
+            double separation = x87_sqrt((v.x * v.x + v.y * v.y) + v.z * v.z);
+            if (separation < 160.0) {
+                if (adjacentOnly && separation < 20.0) {
+                    int neighbourLane = F(int, d, 876);
+                    adjacentOnly = p.road == pos.road && p.object == pos.object && p.segment == pos.segment &&
+                        !((p.m_24 ^ pos.m_24) & 1) &&
+                        neighbourLane >= 0 && neighbourLane < laneCount && neighbourLane != loadingLane &&
+                        !(F(BYTE, d, 88) & 1) && Traffic_ClearOfLoadingLane(it, loadingLane, laneWidth);
+                    adjacentSeen = true;
+                }
                 nodes[n] = d;
                 points[n] = q;
                 posids[n] = p;
@@ -10879,6 +11073,11 @@ extern "C" PositionId* __cdecl Ai_GetNoncontradictoryPosition(PositionId* out, B
     if (n >= 2) {
         if (self == -1)
             AiError(0, 1, s_mainFile, s_mainId, 15109, "Noncontradictory position error", &g_aiEmpty, &g_aiEmpty);
+        // If the original position had no close neighbour, a later
+        // relaxation round can still push it when two other cars repel.
+        // Test the original footprints of just those indirect neighbours.
+        otherPairsClear = adjacentOnly && !adjacentSeen;
+        bool checked[512] = {};
         for (int round = 0; round < 256; round++) {
             BYTE* f[3];
             char alloc;
@@ -10894,6 +11093,13 @@ extern "C" PositionId* __cdecl Ai_GetNoncontradictoryPosition(PositionId* out, B
                     double len = x87_sqrt((d.x * d.x + d.y * d.y) + d.z * d.z);
                     if (!(len < 20.0))
                         continue;
+                    if (otherPairsClear && (i == (unsigned)self || j == (unsigned)self)) {
+                        unsigned k = i == (unsigned)self ? j : i;
+                        if (!checked[k]) {
+                            checked[k] = true;
+                            otherPairsClear = Traffic_ClearLongitudinally(player, nodes[k]-8, pos);
+                        }
+                    }
                     if (len > 1e-6) {
                         double inv = 1.0 / len;
                         d.x = inv * d.x;
@@ -10950,7 +11156,14 @@ extern "C" PositionId* __cdecl Ai_GetNoncontradictoryPosition(PositionId* out, B
         Buf_AppendString(&g_trace, 0, s_getNoncontradictoryPositionLong);
         return out;
     }
-    PositionId* res = &posids[self];
+    // The original relaxation still runs and consumes its usual random
+    // draws. Its centreline-only push must not move a car into a new
+    // longitudinal position when each close body is in a separate lane.
+    // Restore an extended snapshot together on the first load, after
+    // consuming the normal relaxation draws. Older records have no lane.
+    const bool savedPosition = !g_vehicleResourcesInitialized && loadingLane >= 0 && loadingLane < 4096 &&
+        Ai_UsesRoadTraffic(player);
+    PositionId* res = (savedPosition || (adjacentOnly && adjacentSeen) || otherPairsClear) ? &pos : &posids[self];
     PositionId chk = *res;
     if (!Position_Valid(&chk, 0)) {
         sprintf(g_positionText77e6e0, "(%d %g %d %d %x)", res->road, res->t, res->segment, res->object, res->m_24);
@@ -10993,6 +11206,7 @@ extern "C" void FUN_4180f0(); KING_ALIAS("_FUN_4180f0", "_Ai_GoToOrder")    // s
 extern "C" void __cdecl Player_SetDeadline(BYTE* p, double t);
 extern "C" void __cdecl Ai_SetPlayerDeadline(BYTE* player, double delay);
 extern "C" int __cdecl Player_Call477c30(BYTE* p);
+static int NextFreightGate(BYTE* driver,int town);
 extern "C" int __cdecl Ai_RandomOrder(int player, int town);
 KING_VAR(int, g_maxRaceArrivals68d150b, 68d150)
 KING_VAR(int, g_raceArrivals68d154, 68d154)
@@ -11171,19 +11385,29 @@ steps:
             } else if (s == 3) {
                 int pid = -1;
                 double q = 1000000.0;
-                Ai_LoadOrder(p, F(int, p, 128), F(int, p, 132), &q, &pid);
+                int loaded = Ai_LoadOrder(p, F(int, p, 128), F(int, p, 132), &q, &pid);
                 if (!Player_FirstGoods(p + 8))
                     Ai_TruckerNextOrder(p);
                 else {
                     Ai_GoToGoodsTown(p);
                     F(int, p, 100) = 4;
+                    if (gradualFreightRivals && !g_68d188 && loaded == 0 && pid >= 0) {
+                        int id;
+                        Player_FromId(&id);
+                        BYTE* human = (BYTE*)id;
+                        if (human != (BYTE*)g_players && F(int, human, 100) != 5) {
+                            BYTE* goods = (BYTE*)Player_FirstGoods(human + 8);
+                            if (IsCompetitiveFreight(goods))
+                                RegisterFreightCarrier(p, goods);
+                        }
+                    }
                 }
                 Ai_SetPlayerDeadline(p, 1.0);
             } else {
                 int town;
                 Town_PickWithClearAssignmentFlags(&town, (int)g_rng68b9c8);
                 F(int, p, 128) = F(int, g_towns[town], 24);
-                int o = Ai_RandomOrder((int)p, F(int, p, 128));
+                int o = NextFreightGate(p,town);
                 F(int, Iter_Data(&p, 0), 124) = o;
                 if (F(int, p, 132) == -1)
                     ArrivalSendTo(p);
@@ -12997,23 +13221,51 @@ KING_VAR(BYTE, g_addingCompetitor68d114, 68d114)
 
 static unsigned Competitors_Count() { return (g_68a984 - g_68a980) + g_68d164; }
 
+// Sample only empty, independent road drivers who are not visible or already
+// travelling to collect a different load. Each eligible driver has equal odds.
+static BYTE* EmptyFreightCandidate(BYTE* human, BYTE* goods)
+{
+    BYTE* choice = nullptr;
+    unsigned count = 0;
+    for (BYTE* p = *(BYTE**)g_players; p != (BYTE*)g_players; p = F(BYTE*,p,0)) {
+        int job = F(int,p,100);
+        if (p == human || job == 3 || job == 4 || !Player_CanTrade2(p+8) ||
+            F(BYTE*,p,176) != (BYTE*)g_players || F(BYTE*,p,520) || F(BYTE,p,496) ||
+            !FreightChassisAccepts(p,goods) || F(BYTE*,p,104) == human ||
+            !AI_PairOk(human+8,p+8) || (F(DWORD,p,96) & 1) ||
+            (F(int,p,84) != -1 && Vehicle_Exists(F(int,p,84)))) continue;
+        BYTE* cab = F(BYTE*,p,516);
+        if (F(BYTE*,cab,28) != F(BYTE*,cab,32)) continue;
+        DVec3 pos;
+        Road_PointOf(&pos,F(PositionId,p,40));
+        if (x87_player_node_distance(g_68bab0.x,g_68bab0.y,g_68bab0.z,pos.x,pos.y,pos.z)
+            <= g_competitorRange66c6b0) continue;
+        if (++count == 1 || AiRandom() % count == 0) choice = p;
+    }
+    return choice;
+}
+
 // a competitor near the human player's goods: sent to the goods' town, advanced ahead of the camera
-static void Competitor_Take(int hn, BYTE* player)
+static void Competitor_Take(int hn, BYTE* player,bool emptyOnly=false)
 {
     DVec3 at;
     Road_PointOf(&at, F(PositionId, Player_FirstGoods(player), 24));
-    if (!Competitor_CanSpawnAtPosition(player, &at) || !Competitor_CanSpawnAtPosition(player, &at))
-        return;
-    int found;
-    Players_Find4571a0(&found, hn, (int)g_rng68b9c8);
-    if ((void*)found == g_players) {
-        Players_Find457210(&found, hn, (int)g_rng68b9c8);
-        if ((void*)found == g_players)
+    BYTE* f;
+    if (emptyOnly) {
+        f = EmptyFreightCandidate((BYTE*)hn,(BYTE*)Player_FirstGoods(player));
+        if (!f) return;
+    } else {
+        if (!Competitor_CanSpawnAtPosition(player, &at) || !Competitor_CanSpawnAtPosition(player, &at))
             return;
+        int found;
+        Players_Find4571a0(&found, hn, (int)g_rng68b9c8);
+        if ((void*)found == g_players) {
+            Players_Find457210(&found, hn, (int)g_rng68b9c8);
+            if ((void*)found == g_players) return;
+        }
+        f = (BYTE*)found;
+        Player_ClearOrderLists(f + 8);
     }
-    BYTE* f = (BYTE*)found;
-    // A recruited racer gives up both previous manifests and takes the human's first order.
-    Player_ClearOrderLists(f + 8);
     Ai_TakeOrder((int)f, (const BYTE*)(Player_FirstGoods(player)));
     g_addingCompetitor68d114 = 1;
     Player_Place(f, F(PositionId, Player_FirstGoods(player), 24));
@@ -13051,12 +13303,25 @@ static void Competitor_Take(int hn, BYTE* player)
         double step = (double)rnd + (double)(int)(g_68a984 - g_68a980) * gap;
         Ai_AdvancePlayer(f, &step);
     }
+    if (emptyOnly && g_68d15c < Competitors_Count()+1)
+        g_68d15c = Competitors_Count()+1;
     Player_MarkListed(f);
     F(int, f, 100) = 4;
     Player_EndDealOf(f);
     Player_UpdateFlags(f);
     Ai_UpdateAdvancementRegular(f + 8, F(PositionId, f, 40));
     g_addingCompetitor68d114 = 0;
+}
+
+// Existing carriers keep their places. The first 15% of an offer adds no
+// synthetic starters. Near expiry each of the three places is increasingly likely.
+static void SeedFreightStart(int human,double age)
+{
+    if (!(age>0.15 && age<1.) || Competitors_Count()>=7) return;
+    unsigned chance = unsigned(100.*(age-.15)/.85);
+    for (int i=0; i<3 && Competitors_Count()<7; ++i)
+        if (AiRandom()%100 < chance)
+            Competitor_Take(human,(BYTE*)human+8,true);
 }
 
 // [FUN_4262a0] addCompetitor: a competitor of the human player is taken (or found) near the player's goods,
@@ -13071,9 +13336,14 @@ extern "C" void __cdecl Ai_AddCompetitor()
     if (human != (BYTE*)g_players && F(int, human, 100) != 5) {
         BYTE* player = human + 8;
         BYTE* goods = (BYTE*)Player_FirstGoods(player);
-        if (!goods || F(int, goods, 104) != 1 || (g_68ccb8[F(int, goods, 0) * 104 + 48] & 4)) {
+        if (!IsCompetitiveFreight(goods)) {
             Player_CheckGoods(human);
             Player_CheckTownAA(human);
+            goto leave;
+        }
+        if (gradualFreightRivals && !g_68d188) {
+            for (BYTE* n = *(BYTE**)g_players; n != (BYTE*)g_players; n = F(BYTE*, n, 0))
+                RegisterFreightCarrier(n, goods);
             goto leave;
         }
         if (!g_68d15c)
@@ -13112,6 +13382,13 @@ leave:
 KING_VAR(AsmLabel, s_provideNoncontradictoryPositions, 66dc00)
 KING_VAR(double, g_pushRange66c760, 66c760)
 
+// Ordinary campaign drivers leave space as part of their forward road move.
+extern "C" bool __cdecl Ai_UsesRoadTraffic(BYTE* player)
+{
+    int kind = F(int, player, 92);
+    return !g_68d188 && (kind == 2 || kind == 7 || kind == 8);
+}
+
 // [FUN_42a4b0] provideNoncontradictoryPositions: players on the same road and side closer than the range push
 // each other apart (plus a little noise); each one not at its target moves one step forward or back along its
 // tangent by the push
@@ -13128,6 +13405,11 @@ extern "C" void __cdecl Ai_ProvideNoncontradictoryPositions()
         if (!Player_OfIt(it))
             continue;
         BYTE* p = Player_OfIt(it);
+        // Keep streamed-out road followers out of the legacy overlap/push pass.
+        // Traffic_FollowingStep uses their last occupied lane on the road graph.
+        if (Ai_UsesRoadTraffic((BYTE*)it) && F(int, p, 876) != 4096 &&
+            !(F(DWORD, p, 88) & 1) && (F(int, p, 76) == -1 || !Vehicle_Exists(F(int, p, 76))))
+            continue;
         if (F(int, p, 876) == 4096 && F(int, p, 84) != 1)
             continue;
         if (Player_AtTarget(p) & 0xff)
@@ -13175,7 +13457,7 @@ extern "C" void __cdecl Ai_ProvideNoncontradictoryPositions()
         }
     for (unsigned i = 0; i < n; i++) {
         BYTE* p = list[i];
-        if (F(BYTE, p, 88) & 1)
+        if ((F(BYTE, p, 88) & 1) || Ai_UsesRoadTraffic(F(BYTE*, p, 96)))
             continue;
         if (Player_AtTarget(p) & 0xff)
             continue;
@@ -13834,6 +14116,11 @@ static void PlayerData_Cargo(BYTE* o, BYTE* cargo, int at)
         F(int, o, at + 8) = 0;
 }
 
+extern "C" int __cdecl Ai_LicenceCount(BYTE* player)
+{
+    return (F(int, player, 148) - F(int, player, 144)) >> 3;
+}
+
 // [FUN_43fc40] getPlayerData: the player's state copied out for the interface
 extern "C" void __cdecl Ai_GetPlayerData(BYTE* p, BYTE* o)
 {
@@ -13855,7 +14142,7 @@ extern "C" void __cdecl Ai_GetPlayerData(BYTE* p, BYTE* o)
     F(DWORD, o, 40) = F(DWORD, p, 136);
     F(DWORD, o, 44) = F(DWORD, p, 140);
     F(int, o, 48) = F(int, p, 272);
-    F(int, o, 52) = (F(int, p, 148) - F(int, p, 144)) >> 3;
+    F(int, o, 52) = Ai_LicenceCount(p);
     Player_LicenceTimeLeft(p, (double*)(o + 64));
     F(int, o, 56) = F(int, p, 156);
     F(int, o, 72) = F(int, p, 524);
@@ -13929,6 +14216,13 @@ static int OrderInfoPlayer_Leave(int r)
 }
 
 // [FUN_442350] getOrderInfo: fills oi with one of the player's own orders; -1 when there is no such order
+extern "C" unsigned __cdecl Player_CarriedOrderCount(BYTE* player)
+{
+    BYTE** orders = (BYTE**)Player_Orders(player, 0);
+    if (!orders || !orders[0]) return 0;
+    return unsigned(orders[1] - orders[0]) / 144;
+}
+
 extern "C" int __cdecl Ai_GetPlayerOrderInfo(BYTE* p, unsigned idx, BYTE* oi)
 {
     Buf_Append(&g_trace, 0, g_tagArt, 8);
@@ -15389,8 +15683,9 @@ static void Orders_PushBack(BYTE** v, const BYTE* oi)
         OrderInfoVec_InsertAux(v, 0, v[1], oi);
 }
 
-// [FUN_440970] getOrderList: the town's own orders, then up to 4 random takeable orders to other towns (40 tries,
-// each town and order once)
+static void Kiosk_AddNeighbourOrders(BYTE* player, BYTE* origin, BYTE** orders);
+
+// Local postings keep their original depot order.
 extern "C" int __cdecl Ai_GetOrderList(int player, BYTE* town, BYTE* list)
 {
     Buf_Append(&g_trace, 0, g_tagArt, 8);
@@ -15416,49 +15711,9 @@ extern "C" int __cdecl Ai_GetOrderList(int player, BYTE* town, BYTE* list)
             Orders_PushBack(orders, oi);
         Rec440dd0_FreeVectors(oi, 0);
     }
-    BYTE rng[228];
-    Rng_Seed(rng, 0, Ftol(AI_Time() * 0.0002));
-    DWORD* seen[3] = { 0, 0, 0 };
-    DWORD* b = (DWORD*)Vec4b_AllocCopy(40, 0, 0);
-    seen[0] = b;
-    seen[1] = b;
-    seen[2] = b + 40;
-    int found = 0;
-    for (int k = 0; k < 40; k++) {
-        int to;
-        Town_PickOther(&to, (int)town, (int)rng);
-        if (to == -1)
-            continue;
-        int r = (int)Rng_Random(rng, 0, 9);
-        if ((BYTE*)g_towns[to] == town)
-            continue;
-        DWORD key = (DWORD)(r + to * 1000);
-        DWORD* it = seen[0];
-        while (it != seen[1] && *it != key)
-            it++;
-        if (it != seen[1])
-            continue;
-        if (seen[1] != seen[2]) {
-            Construct4(seen[1], &key);
-            seen[1]++;
-        } else
-            Vec4b_Insert452000((DWORD*)seen, 0, seen[1], &key);
-        Fx_InitState(oi, 0);
-        Ai_GetOrderInfoIdx((BYTE*)player, to, r, oi);
-        if (oi[184]) {
-            Orders_PushBack(orders, oi);
-            if (++found >= 4) {
-                Rec440dd0_FreeVectors(oi, 0);
-                break;
-            }
-        }
-        Rec440dd0_FreeVectors(oi, 0);
-    }
+    Kiosk_AddNeighbourOrders((BYTE*)player, town, orders);
     F(int, list, 32) = (int)(orders[1] - orders[0]) / 192;
     F(BYTE*, list, 36) = orders[0];
-    unsigned cap = (unsigned)(seen[2] - seen[0]);
-    if (cap)
-        Ai_PoolFree(seen[0], cap * 4);
     Trace_Tag((const DWORD*)g_tagMpl);
     Trace_CopyName(s_getOrderList);
     return 0;
@@ -15666,9 +15921,214 @@ KING_VAR(AsmLabel, s_giveOrder66d304, 66d304)
 extern "C" void FUN_417820(); KING_ALIAS("_FUN_417820", "_Ai_ArriveAt")    // a player's arrival at a position (player, PositionId32)
 extern "C" void FUN_4180f0(); KING_ALIAS("_FUN_4180f0", "_Ai_GoToOrder")    // sends a player to a town's order (player, town, order)
 
+extern "C" double __cdecl Road_DistanceBetween(BYTE* e, PositionId a, PositionId b);
+
+// Measure the part of an edge the driver would actually traverse. The campaign
+// planner assigns a large price to a closed or wrong-way road object.
+static double HireRoadLength(RoadEdge* edge, PositionId start, bool reverse)
+{
+    PositionId end;
+    if (reverse) Road_EdgeStart(&end, edge);
+    else Road_EdgeEnd(&end, edge);
+    const double distance = Road_DistanceBetween((BYTE*)edge, start, end);
+    if (distance == 0) return 0;
+    const int count = int(edge->objectsEnd - edge->objects);
+    const DWORD forbidden = 64 | (reverse ? 4 : 8);
+    for (int i = reverse ? 0 : start.object; i < count && (!reverse || i <= start.object); ++i) {
+        if (!(edge->objects[i]->id & forbidden)) continue;
+        if (i == start.object) {
+            PositionId boundary = start;
+            boundary.segment = reverse ? 0 : edge->objects[i]->SegmentCount() - 1;
+            boundary.t = reverse ? 0 : 1;
+            if (Road_DistanceBetween((BYTE*)edge, start, boundary) == 0) continue;
+        }
+        return s_noRoute;
+    }
+    return distance;
+}
+
+// Search until every node tied with the nearest eligible destination has been settled.
+// The first listed destination wins a tie, including coincident bays and zero-cost links.
+static int NearestHireDestination(PositionId from, const std::vector<int>& nodes, double& shortest,
+                                  std::vector<double>* allDistances = nullptr)
+{
+    shortest = s_noRoute;
+    if (nodes.empty()) return -1;
+    std::vector<int> targetAt(g_roadNodesEnd - g_roadNodes, -1);
+    for (int i = int(nodes.size()) - 1; i >= 0; --i)
+        if (ValidNode(nodes[i])) targetAt[nodes[i]] = i;
+    int unsettled = allDistances ? int(std::count_if(targetAt.begin(), targetAt.end(),
+        [](int index) { return index >= 0; })) : 0;
+    int choice = -1;
+    typedef std::pair<double, int> Visit;
+    std::priority_queue<Visit, std::vector<Visit>, std::greater<Visit>> pending;
+    std::vector<double> distances(g_roadNodesEnd - g_roadNodes, s_noRoute);
+    auto visit = [&](RoadNode* node, double distance) {
+        if (distance >= 0 && distance < distances[node->id]) {
+            distances[node->id] = distance;
+            pending.push(Visit(distance, node->id));
+        }
+    };
+    if (ValidNode(from.node)) {
+        visit(g_roadNodes[from.node], 0);
+    } else {
+        RoadEdge* edge = g_roadEdges[from.road];
+        visit(edge->from, HireRoadLength(edge, from, true));
+        visit(edge->to, HireRoadLength(edge, from, false));
+    }
+    while (!pending.empty()) {
+        Visit next = pending.top();
+        pending.pop();
+        if (!allDistances && next.first > shortest) break;
+        if (next.first > distances[next.second]) continue;
+        int index = targetAt[next.second];
+        if (index >= 0 && (next.first < shortest || (next.first == shortest && (choice < 0 || index < choice)))) {
+            shortest = next.first;
+            choice = index;
+        }
+        if (allDistances && index >= 0 && --unsettled == 0) break;
+        RoadNode* node = g_roadNodes[next.second];
+        for (int dir = 0; dir < 2; ++dir) {
+            for (RoadEdge** it = node->edges[dir].begin; it != node->edges[dir].end; ++it) {
+                RoadEdge* edge = *it;
+                PositionId start;
+                if (dir) Road_EdgeEnd(&start, edge);
+                else Road_EdgeStart(&start, edge);
+                double length = HireRoadLength(edge, start, dir != 0);
+                if (length < s_noRoute)
+                    visit(dir ? edge->from : edge->to, next.first + length);
+            }
+        }
+    }
+    if (allDistances) allDistances->swap(distances);
+    return choice;
+}
+
+static const double kTrafficCruiseSpeed = 13.88888888888889; // 50 km/h in world metres per simulation second.
+
+static void Kiosk_AddNeighbourOrders(BYTE* player, BYTE* origin, BYTE** orders)
+{
+    int source;
+    Town_ResolveRoadNodeId(&source, origin);
+    if (!ValidNode(source)) return;
+    PositionId from;
+    PositionInit(&from, source);
+    struct Depot { int town, node; };
+    std::vector<Depot> depots;
+    std::vector<int> targets;
+    for (int i = 0; i < g_townsEnd - g_towns; ++i) {
+        BYTE* town = (BYTE*)g_towns[i];
+        if (town == origin || (F(BYTE,town,96) & 3)) continue;
+        int node;
+        Town_ResolveRoadNodeId(&node, town);
+        if (!ValidNode(node)) continue;
+        depots.push_back({i, node});
+        targets.push_back(node);
+        for (BYTE* gate = F(BYTE*,town,28); gate != F(BYTE*,town,32); gate += 16)
+            targets.push_back(F(int,gate,0));
+    }
+    double nearest;
+    std::vector<double> metres;
+    if (NearestHireDestination(from, targets, nearest, &metres) < 0) return;
+    std::stable_sort(depots.begin(), depots.end(), [&](const Depot& a, const Depot& b) {
+        return metres[a.node] < metres[b.node];
+    });
+    struct Quote { int town, slot; double pay; };
+    std::vector<Quote> quotes;
+    int eligibleTowns = 0;
+    for (const auto& depot : depots) {
+        if (metres[depot.node] >= s_noRoute) break;
+        BYTE* town = (BYTE*)g_towns[depot.town];
+        BYTE* first = F(BYTE*,town,28);
+        bool active = false;
+        for (BYTE* gate = first; gate != F(BYTE*,town,32); gate += 16) {
+            int node = F(int,gate,0);
+            if (!ValidNode(node) || metres[node] >= s_noRoute) continue;
+            int slot = int(gate-first)/16;
+            BYTE info[192];
+            Fx_InitState(info,0);
+            if (Ai_GetOrderInfoIdx(player,depot.town,slot,info) == 0) {
+                double pay = F(double,info,120), remaining = F(double,info,168);
+                if (pay > 0 && remaining > 0) {
+                    active = true;
+                    if (metres[node] / kTrafficCruiseSpeed < remaining)
+                        quotes.push_back({depot.town,slot,pay});
+                }
+            }
+            Rec440dd0_FreeVectors(info,0);
+        }
+        if (active && ++eligibleTowns == 2) break;
+    }
+    // Stable ties prefer the nearer town, then the lower gate index.
+    std::stable_sort(quotes.begin(),quotes.end(),[](const Quote& a,const Quote& b) {
+        return a.pay > b.pay;
+    });
+    for (size_t i = 0; i < quotes.size() && i < 4; ++i) {
+        BYTE info[192];
+        Fx_InitState(info,0);
+        if (Ai_GetOrderInfoIdx(player,quotes[i].town,quotes[i].slot,info) == 0)
+            Orders_PushBack(orders,info);
+        Rec440dd0_FreeVectors(info,0);
+    }
+}
+
+static int FirstHireTown(PositionId from)
+{
+    if (!PositionValid(&from)) return -1;
+    std::vector<int> nodes(g_townsEnd - g_towns, -1);
+    for (void** it = g_towns; it != g_townsEnd; ++it) {
+        BYTE* town = (BYTE*)*it;
+        if (!(F(BYTE, town, 96) & 3))
+            Town_ResolveRoadNodeId(&nodes[it - g_towns], town);
+    }
+    double distance;
+    return NearestHireDestination(from, nodes, distance);
+}
+
 // [FUN_4185d0] a trucker (+92 == 2) with goods heads for their town (state 4); one without takes a random order
 // of the nearest free town (state 3), arriving where it is when there is none; others just arrive
-extern "C" void __cdecl Ai_TruckerNextOrder(BYTE* p)
+// Prefer the human consignment only while this very posting still exists.
+// Existing assignments are left alone. Check available capacity with the same
+// weight and volume calculation as a normal pickup by an empty driver.
+static int PreferredFreightGate(BYTE* driver,int town)
+{
+    if (!gradualFreightRivals || g_68d188 || Competitors_Count()>=7) return -1;
+    const auto& w=freight_admission::Current();
+    if (town!=w.sourceTown || w.gate<0 || !(Ai_Clock()<w.closes)) return -1;
+    int hn;
+    Player_FromId(&hn);
+    BYTE* human=(BYTE*)hn;
+    if (human==(BYTE*)g_players) return -1;
+    BYTE* goods=(BYTE*)Player_FirstGoods(human+8);
+    if (!SameFreightWindow(goods) || !FreightChassisAccepts(driver,goods)) return -1;
+    BYTE* base=(BYTE*)g_towns[town];
+    BYTE* entries=F(BYTE*,base,28);
+    if (!entries || w.gate>=(F(BYTE*,base,32)-entries)/16) return -1;
+    BYTE* entry=entries+w.gate*16;
+    BYTE* offer=F(BYTE*,entry,F(int,VehicleOf(F(BYTE*,driver,516)),32)==1 ? 12 : 8);
+    if (!offer || F(int,offer,0)!=w.cargo || F(int,offer,12)!=w.destination ||
+        F(double,offer,16)!=w.closes) return -1;
+    double distance=0.;
+    Road_PositionCostBest(0,F(PositionId,goods,24),F(PositionId,human,40),&distance);
+    if (!(distance>=0. && distance<1.e8)) return -1;
+    double progress=distance/(F(double,goods,112)>1. ? F(double,goods,112) : 1.);
+    double chance=.20+.65*(progress<1. ? progress : 1.);
+    if (AiRandom()%100>=unsigned(chance*100.)) return -1;
+    double weight, volume, quantity;
+    Costs_Balance(driver,&weight,&volume,&quantity,g_68ccb8+w.cargo*104);
+    return quantity>0. && weight>0. && volume>0. ? w.gate : -1;
+}
+
+static int NextFreightGate(BYTE* driver,int town)
+{
+    if (gradualFreightRivals && !Player_FirstGoods(driver+8)) {
+        int gate=PreferredFreightGate(driver,town);
+        if (gate>=0) return gate;
+    }
+    return Ai_RandomOrder((int)driver,F(int,g_towns[town],24));
+}
+
+static void TruckerNextOrder(BYTE* p, bool firstHire)
 {
     Buf_Append(&g_trace, 0, g_tagArt, 8);
     Buf_AppendString(&g_trace, 0, s_giveOrder66d304);
@@ -15681,9 +16141,16 @@ extern "C" void __cdecl Ai_TruckerNextOrder(BYTE* p)
     if (!Player_FirstGoods(p + 8)) {
         BYTE st[64];
         int t;
-        int town = *Town_NearestFree(&t, (const DVec3*)Player_CopyWorldPosition(st, p));
+        int town = firstHire ? FirstHireTown(F(PositionId, p, 40)) :
+                               *Town_NearestFree(&t, (const DVec3*)Player_CopyWorldPosition(st, p));
+        if (town < 0) {
+            Ai_ArriveAt(p, F(PositionId, p, 40));
+            Trace_Tag((const DWORD*)g_tagMpl);
+            Trace_CopyName(s_giveOrder66d304);
+            return;
+        }
         F(int, p, 128) = F(int, (BYTE*)g_towns[town], 24);
-        int r = Ai_RandomOrder((int)p, F(int, p, 128));
+        int r = firstHire ? Ai_RandomOrder((int)p,F(int,p,128)) : NextFreightGate(p,town);
         BYTE* it = p;
         F(int, Iter_Data(&it, 0), 124) = r;
         if (F(int, p, 132) == -1) {
@@ -15703,6 +16170,8 @@ extern "C" void __cdecl Ai_TruckerNextOrder(BYTE* p)
 }
 
 // ---------------------------------------------------------------------------
+extern "C" void __cdecl Ai_TruckerNextOrder(BYTE* p) { TruckerNextOrder(p, false); }
+
 // the AI event hook
 
 KING_VAR(AsmLabel, s_aiEvent66c7f8, 66c7f8)
@@ -15951,7 +16420,7 @@ extern "C" int* __cdecl Road_FindNearestNodeIndex(int* out, const DVec3* p);
 
 // [FUN_419760] a player (not a kind-9 one) leaves its hire or sale state and its market place, and (unless human)
 // heads for its goods' town, its next order or the nearest node
-extern "C" int __cdecl Ai_GoIdle(BYTE* p)
+static int GoIdle(BYTE* p, bool firstHire)
 {
     Buf_Append(&g_trace, 0, g_tagArt, 8);
     Buf_AppendString(&g_trace, 0, s_goIdle66d470);
@@ -15998,7 +16467,7 @@ extern "C" int __cdecl Ai_GoIdle(BYTE* p)
     Road_PointOf(&pt, F(PositionId, p, 40));
     if (!Player_FirstGoods(p + 8)) {
         if (F(int, p, 92) == 2)
-            Ai_TruckerNextOrder(p);
+            TruckerNextOrder(p, firstHire);
         else {
             int n;
             Ai_GoToNode(p, *Road_FindNearestNodeIndex(&n, &pt));
@@ -16014,6 +16483,9 @@ extern "C" int __cdecl Ai_GoIdle(BYTE* p)
 }
 
 // ---------------------------------------------------------------------------
+extern "C" int __cdecl Ai_GoIdle(BYTE* p) { return GoIdle(p, false); }
+extern "C" int __cdecl Ai_DispatchHire(BYTE* p) { return GoIdle(p, true); }
+
 // findAppropriateParkingPlace(int& index, ParkingData& parkingData, double distance)
 
 KING_VAR(AsmLabel, s_findParkingPlace66d378, 66d378)
@@ -16878,13 +17350,14 @@ extern "C" void __cdecl Ai_HumanRaceTick()
 
 // [FUN_427430] the human finishes: a racer is disqualified (and a hired one leaves its hire), then the
 // waiting timer, its race time and the bankruptcy check
-extern "C" int __cdecl Ai_HumanFinished()
+static int HumanFinished(bool keepStreakOutsideRace)
 {
     int s;
     BYTE* h = (BYTE*)*Player_FromId(&s);
     if (h == (BYTE*)g_players)
         return 0;
-    if (F(int, h, 100) == 5) {
+    bool racing = F(int, h, 100) == 5;
+    if (racing) {
         Player_StopWaiting(h);
         Messages_Add(Message_Text((const char*)s_disqualified66da60));
         if ((char)Player_IsHuman((BYTE*)s)) {
@@ -16898,10 +17371,15 @@ extern "C" int __cdecl Ai_HumanFinished()
     Ai_RestartWaitTimer();
     h = (BYTE*)s;
     F(double, h, 808) = Ai_Clock() - F(double, h, 792);
-    if (!g_68d188)
+    if (!g_68d188 && (racing || !keepStreakOutsideRace))
         F(int, (BYTE*)s, 536) = 0;
     Player_CheckBankrupt((BYTE*)s);
     return 0;
+}
+
+extern "C" int __cdecl Ai_HumanFinished()
+{
+    return HumanFinished(false);
 }
 
 // [FUN_4774e0] Append one expiry time per licence awarded to this driver.
@@ -17037,13 +17515,15 @@ extern "C" int* __cdecl NameMap68d008_Find(int* out, const char* name) { return 
 // [FUN_44a1c0]
 extern "C" int* __cdecl NameMap68cf10_Find(int* out, const char* name) { return NameMap_Find(&w_hash68cf10, out, name); }
 
+static bool FreightRoadRacer(BYTE* player);
+
 // [FUN_409fc0] retraceCompetitorRegular(PlayerId player)
 extern "C" void __cdecl Ai_RetraceCompetitorRegular(int player)
 {
     Trace_EnterAppend((const char*)s_retraceCompetitorRegular);
     if ((char)Player_RefreshFlagsAndGetRacerByte((BYTE*)player) && F(int, (BYTE*)player, 100) != 5) {
         double lead;
-        if (Ai_HumanLead((BYTE*)player, &lead) && F(char, (BYTE*)player, 848)) {
+        if (!FreightRoadRacer((BYTE*)player) && Ai_HumanLead((BYTE*)player, &lead) && F(char, (BYTE*)player, 848)) {
             int s;
             BYTE* h = (BYTE*)*Player_FromId(&s);
             CallC(FUN_478260, player, *(const Blob32*)(h + 40), 2);
@@ -17773,7 +18253,7 @@ extern "C" void __cdecl Ai_Tick()
     Fw_Nop();
     r_68d134++;
     if (r_66c60a) {
-        g_loadTick68d13c = 200;
+        g_vehicleResourceScanCounter = 200;
         Ai_LoadEntities();
         r_66c60a = 0;
     }
@@ -17928,8 +18408,614 @@ extern "C" PositionId* __cdecl Ai_GetPositionIdAll(PositionId* out, const DVec3*
     return out;
 }
 
-// [FUN_41ae60] processMove(PlayerId player): ends a finished hire or sale, takes the next order when due,
-// and for a free player that isn't moving starts a move
+// Distance across a junction on this driver's planned outgoing branch.
+// A negative result means the other position is on a different route.
+static double Traffic_NextEdgeDistance(BYTE* driver, PositionId pos, PositionId lead)
+{
+    RoadEdge* edge = g_roadEdges[pos.road];
+    RoadEdge* next = g_roadEdges[lead.road];
+    RoadNode* exitNode = (pos.m_24 & 1) ? edge->from : edge->to;
+    if (((lead.m_24 & 1) ? next->to : next->from) != exitNode)
+        return -1;
+    const HopVec& route = F(HopVec, driver, 16);
+    const int node = F(int, exitNode, 16);
+    const Hop* hop = route.begin;
+    while (hop != route.end && hop->node != node)
+        ++hop;
+    if (hop == route.end || hop->edge != next)
+        return -1;
+    PositionId junction;
+    Position_InitNode(&junction, 0, node);
+    return Road_DistanceBetween((BYTE*)edge, pos, junction)
+         + Road_DistanceBetween((BYTE*)next, junction, lead);
+}
+
+// The next hop must follow the current occurrence of this directed edge.
+static const Hop* Traffic_NextHop(BYTE* player, PositionId pos, RoadEdge* edge, RoadNode* exitNode)
+{
+    const HopVec& route = F(HopVec, player, 24);
+    if (route.begin == route.end)
+        return nullptr;
+    const Hop* hop = route.begin;
+    if (pos.m_28 >= 0 && pos.m_28 < route.end - route.begin &&
+        route.begin[pos.m_28].edge == edge)
+        hop += pos.m_28;
+    while (hop != route.end && (hop->edge != edge || ((hop->dir ^ pos.m_24) & 1)))
+        ++hop;
+    if (hop == route.end || ++hop == route.end || hop->node != exitNode->id || !hop->edge)
+        return nullptr;
+    return hop;
+}
+
+// Check the entrance of the actual next road. Sampling a fixed distance ahead
+// can miss a short single-lane connector between two wide roads.
+extern "C" int __cdecl Traffic_ApproachLane(BYTE* player, PositionId pos, int desired, double* remaining, bool coupled)
+{
+    *remaining = -1;
+    if (desired <= 0 || pos.road < 0 || !Ai_UsesRoadTraffic(player) || (Player_Flags(player) & ((coupled ? 0 : 1) | 0x4000 | 0x80000 | 0x8000000)))
+        return desired;
+    RoadEdge* edge = g_roadEdges[pos.road];
+    RoadNode* exitNode = (pos.m_24 & 1) ? edge->from : edge->to;
+    const Hop* hop = Traffic_NextHop(player, pos, edge, exitNode);
+    if (!hop)
+        return desired;
+    PositionId entry;
+    if (hop->edge->from == exitNode)
+        Road_EdgeStart(&entry, hop->edge);
+    else if (hop->edge->to == exitNode)
+        Road_EdgeEnd(&entry, hop->edge);
+    else
+        return desired;
+    RoomInfo info = {};
+    Road_GetRoadParameters(entry, &info);
+    double halfWidth = F(double, &info, 8) * 0.5;
+    if (halfWidth <= 0)
+        return desired;
+    int count = (int)((halfWidth + 1.75) / 3.5);
+    int outside = count > 0 ? count - 1 : 0;
+    if (outside >= desired)
+        return desired;
+    PositionId junction;
+    Position_InitNode(&junction, 0, exitNode->id);
+    double distance = Road_DistanceBetween((BYTE*)edge, pos, junction);
+    // At 20 m/s, crossing one 4 m lane at the 1.5 m/s cap needs 54 m.
+    if (distance > 8.0 + 54.0 * (desired - outside))
+        return desired;
+    *remaining = distance;
+    return outside;
+}
+
+bool refineAmbientTraffic = false;
+bool useFreightRivalDrivetrain = false;
+bool useFreightManualGears = false;
+
+static bool FreightRoadRacer(BYTE* player)
+{
+    return useFreightRivalDrivetrain && !g_68d188 && F(int, player, 92) == 2 &&
+           F(int, player, 100) == 4 && F(BYTE, player, 496);
+}
+
+// Look along the current carriageway and the planned exit at the first junction.
+static double FreightRoadPace(BYTE* player)
+{
+    PositionId pos = F(PositionId, player, 40);
+    if (!ValidRoad(pos.road) || pos.node >= 0)
+        return 50. / 3.6;
+    const double sampleDistance = 25.0;
+    const double lateralAcceleration = 4.0;
+    const double braking = 2.0;
+    // The engine map, mass and grade still determine whether the truck can
+    // reach this straight-line request. Curvature and traffic can lower it.
+    const double openRoadSpeed = 28.0;
+    double pace = openRoadSpeed;
+    DVec3 tangent;
+    Ai__GetTangent(&tangent, pos);
+    for (int sample = 0; sample < 3; ++sample) {
+        double remaining = sampleDistance;
+        PositionId ahead = Adv_Step(pos, &remaining);
+        double travelled = sampleDistance - x87_fabs(remaining);
+        if (!(travelled > 0.0))
+            travelled = 0.0;
+        double distance = sample * sampleDistance;
+        DVec3 next;
+        if (ahead.node >= 0) {
+            RoadEdge* edge = g_roadEdges[pos.road];
+            RoadNode* junction = g_roadNodes[ahead.node];
+            const Hop* hop = Traffic_NextHop(player, pos, edge, junction);
+            if (!hop || (hop->edge->from != junction && hop->edge->to != junction)) {
+                const double approach = 50.0 / 3.6;
+                double limit = x87_sqrt(approach * approach + 2 * braking * (distance + travelled));
+                if (limit < pace) pace = limit;
+                break;
+            }
+            PositionId entry;
+            if (hop->edge->from == junction) Road_EdgeStart(&entry, hop->edge);
+            else Road_EdgeEnd(&entry, hop->edge);
+            entry.m_24 = hop->dir;
+            Ai__GetTangent(&next, entry);
+            // The outgoing tangent applies at the junction. Estimate curvature
+            // over the same 25 m chord even when the last partial sample is short.
+            distance += travelled;
+            travelled = sampleDistance;
+        } else {
+            Ai__GetTangent(&next, ahead);
+        }
+        double lengths = x87_sqrt((tangent.x*tangent.x + tangent.y*tangent.y) *
+                                  (next.x*next.x + next.y*next.y));
+        if (lengths > 0.0 && travelled > 0.1) {
+            double cosine = (tangent.x*next.x + tangent.y*next.y) / lengths;
+            if (cosine < 1.0) {
+                double turn = x87_sqrt(2.0 * (1.0 - cosine));
+                double limit = x87_sqrt(lateralAcceleration * travelled / turn + 2 * braking * distance);
+                if (limit < pace)
+                    pace = limit;
+            }
+        }
+        if (ahead.node >= 0)
+            break;
+        tangent = next;
+        pos = ahead;
+    }
+    // A new road segment can lower the target in one tick. Apply the same
+    // braking rate used for planning; following and emergency stops run later.
+    const double dt = Ai_Clock() - g_lastSpeedTime68d0f0;
+    const DVec3& velocity = F(DVec3, player, 352);
+    const double speed = x87_sqrt(velocity.x*velocity.x + velocity.y*velocity.y + velocity.z*velocity.z);
+    if (dt > 0.0 && pace < speed - braking * dt)
+        pace = speed - braking * dt;
+    return pace;
+}
+
+static double FreightRivalStep(BYTE* player, double request)
+{
+    if (!FreightRoadRacer(player) || !(request > 0))
+        return request;
+    const int count = int(g_vehiclesEnd - g_vehicles);
+    double mass = 0;
+    int engineModel = -1;
+    for (int slot = 516; slot <= 520; slot += 4) {
+        BYTE* manifest = F(BYTE*, player, slot);
+        if (!manifest && slot == 520)
+            continue;
+        if (!manifest)
+            return request;
+        const int vehicle = F(int, manifest, 4);
+        if (vehicle < 0 || vehicle >= count)
+            return request;
+        int model = F(int, g_vehicles[vehicle], 64);
+        if (model < 0 || model >= 80 || !(g_carTypes[model].m_0 > 0))
+            return request;
+        mass += g_carTypes[model].m_0;
+        if (slot == 516)
+            engineModel = model;
+    }
+    double freight, volume;
+    Player_CargoSums(player, &freight, &volume);
+    const DVec3& v = F(DVec3, player, 352);
+    double speed = x87_sqrt(v.x*v.x + v.y*v.y + v.z*v.z);
+    double grade = speed > 0.5 ? v.z / speed : 0.0;
+    if (useFreightManualGears) {
+        double now = Ai_Clock();
+        return freight_gears::Advance(F(char*,player,8),engineModel,mass+freight,speed,grade,
+                                      now,now-g_lastSpeedTime68d0f0,request);
+    }
+    return Car_RivalRoadStep(engineModel, mass + freight, speed, grade,
+                             Ai_Clock() - g_lastSpeedTime68d0f0, request);
+}
+
+
+extern "C" double __cdecl Traffic_QueueSpacing(BYTE* follower, BYTE* leader, double reference);
+
+// Calculate a voluntary lane change for through traffic. An ordered lane,
+// a racer and a vehicle reversing or outside its carriageway keep their
+// existing lane selection in Fx_LevelForHeight.
+extern "C" int __cdecl Traffic_ThroughLane(BYTE* player, int outside, double width,
+                                           int preferred, double requestedSpeed, bool* voluntary)
+{
+    *voluntary = false;
+    const bool refined = refineAmbientTraffic;
+    if (outside < (refined ? 1 : 2) || width <= 0 || !Ai_UsesRoadTraffic(player) || F(BYTE, player, 496))
+        return preferred;
+    const int lane = F(int, player, 884);
+    const PositionId pos = F(PositionId, player, 40);
+    if (pos.road < 0 || lane < 0 || lane > outside || g_pushRange66c760 <= 0)
+        return preferred;
+
+    // A rightward return needs one lane crossing. Starting a discretionary
+    // pass needs room for two. Keep the junction controller on shorter pieces.
+    RoadEdge* edge = g_roadEdges[pos.road];
+    if (pos.object < 0 || pos.object >= edge->objectsEnd - edge->objects)
+        return preferred;
+    const double crossingDistance = width / 1.5 * kTrafficCruiseSpeed;
+    const double pieceLength = CallVirt<double>(edge->objects[pos.object], 36);
+    if (pieceLength < (refined ? crossingDistance : 2.0 * crossingDistance))
+        return preferred;
+
+    DVec3 tangent;
+    Ai__GetTangent(&tangent, pos);
+    const double length = x87_sqrt(tangent.x * tangent.x + tangent.y * tangent.y);
+    if (length <= 0)
+        return preferred;
+    const double tx = tangent.x / length, ty = tangent.y / length;
+    const DVec3& velocity = F(DVec3, player, 352);
+    const double speed = velocity.x * tx + velocity.y * ty;
+    if (speed < 0) // The road direction and the current motion disagree.
+        return lane;
+
+    // A follower may already have matched its leader's speed. Use the
+    // ordinary 50 km/h cruise reference or an explicit driving speed when
+    // judging the benefit of passing, and actual speed for a closing rear.
+    const double cruise = requestedSpeed >= 0 ? requestedSpeed : kTrafficCruiseSpeed;
+    const double horizon = width / 1.5 + 1.0;
+    bool leftFree = true, rightFree = true, slowerAhead = false;
+    const DVec3& here = F(DVec3, player, 312);
+    PlayerListNode* head = (PlayerListNode*)g_players;
+    for (PlayerListNode* it = head->next; it != head; it = it->next) {
+        BYTE* other = Player_OfIt(it);
+        if (!other || (BYTE*)it == player)
+            continue;
+        PositionId there = F(PositionId, other, 32);
+        if (there.road < 0)
+            continue;
+        const bool sameEdge = there.road == pos.road;
+        if (sameEdge && ((there.m_24 ^ pos.m_24) & 1))
+            continue;
+        const bool physical = (F(BYTE, other, 88) & 1) != 0;
+        const int reported = F(int, other, 876);
+        if (!physical && (reported < lane - 1 || reported > lane + 1))
+            continue;
+        const DVec3& point = F(DVec3, other, physical ? 616 : 304);
+        const double dx = point.x - here.x, dy = point.y - here.y, dz = point.z - here.z;
+        const DVec3& ov = F(DVec3, other, 344);
+        const double otherSpeed = ov.x * tx + ov.y * ty;
+        // Cheap rejection before querying route distances and vehicle bounds.
+        const double radius = g_pushRange66c760 + 60.0 + horizon * (x87_fabs(speed) + x87_fabs(otherSpeed) + cruise);
+        if (dx * dx + dy * dy + dz * dz > radius * radius)
+            continue;
+        bool ahead;
+        double distance;
+        if (sameEdge) {
+            PositionId start = pos;
+            ahead = pos.m_24 & 1 ? Pos_Before(&there, 0, start) : Pos_Before(&start, 0, there);
+            distance = Road_DistanceBetween((BYTE*)edge, pos, there);
+        } else {
+            distance = Traffic_NextEdgeDistance(player + 8, pos, there);
+            ahead = distance >= 0;
+            if (!ahead)
+                distance = Traffic_NextEdgeDistance(other, there, pos);
+            if (distance < 0)
+                continue;
+        }
+        int occupied = reported;
+        if (physical && sameEdge) {
+            // Use the body's lateral position as well as the driver's
+            // reported lane while the body straddles a lane marking.
+            DVec3 anchor, direction;
+            Road_PointOf(&anchor, there);
+            Ai__GetTangent(&direction, there);
+            const double norm = x87_sqrt(direction.x * direction.x + direction.y * direction.y);
+            if (norm > 0) {
+                double across = ((point.x - anchor.x) * direction.y -
+                                 (point.y - anchor.y) * direction.x) / norm;
+                occupied = across >= 0 ? (int)(across / width) : -1;
+            }
+        }
+        const bool current = occupied == lane || reported == lane;
+        const bool left = lane > 0 && (occupied == lane - 1 || reported == lane - 1);
+        const bool right = occupied == lane + 1 || reported == lane + 1;
+        if (!current && !left && !right)
+            continue;
+        // Keep the same bumper allowance as the longitudinal controller.
+        const double spacing = ahead ? Traffic_QueueSpacing(player, (BYTE*)it, g_pushRange66c760) :
+                                       Traffic_QueueSpacing((BYTE*)it, player, g_pushRange66c760);
+        const double reference = ahead && (current || right) && cruise > speed ? cruise : speed;
+        const double closing = ahead ? reference - otherSpeed : otherSpeed - speed;
+        const double reserve = spacing + 2.0 + (closing > 0 ? closing * horizon : 0.0);
+        if (distance >= reserve)
+            continue;
+        if (current && ahead && closing > 1.5)
+            slowerAhead = true;
+        if (left)
+            leftFree = false;
+        if (right)
+            rightFree = false;
+    }
+    *voluntary = true;
+    const bool clearRight = lane < outside && rightFree;
+    if (refined && clearRight)
+        return lane + 1;
+    if (outside >= 2 && slowerAhead && lane > 0 && leftFree && pieceLength >= 2.0 * crossingDistance)
+        return lane - 1;
+    return clearRight ? lane + 1 : lane;
+}
+
+
+extern "C" bool __cdecl Traffic_IsSoleLaneBlocker(BYTE* merger, BYTE* receiver, int lane);
+
+// Free forward travel in the adjacent lane. A close vehicle on either side
+// holds the merge. A departing leader progressively opens space to follow.
+extern "C" double __cdecl Traffic_MergeRoom(BYTE* player, int lane, int requested, double width, double travel, bool allowStraightCrawl)
+{
+    const PositionId pos = F(PositionId, player, 40);
+    if (lane == requested || lane == 4096 || pos.road < 0 || g_pushRange66c760 <= 0)
+        return travel;
+    const int nextLane = lane + (requested > lane ? 1 : -1);
+    const DVec3& here = F(DVec3, player, 312);
+    const double radius = g_pushRange66c760 + travel;
+    PlayerListNode* head = (PlayerListNode*)g_players;
+    for (PlayerListNode* it = head->next; it != head; it = it->next) {
+        BYTE* other = Player_OfIt(it);
+        if (!other || (BYTE*)it == player)
+            continue;
+        const bool physical = (F(BYTE, other, 88) & 1) != 0;
+        int otherLane = F(int, other, 876);
+        if (otherLane != nextLane && !(physical && otherLane == 4096))
+            continue;
+        PositionId there = F(PositionId, other, 32);
+        if (there.road < 0)
+            continue;
+        const DVec3& point = F(DVec3, other, physical ? 616 : 304);
+        double dx = point.x - here.x, dy = point.y - here.y, dz = point.z - here.z;
+        const double offset = (nextLane + 0.5) * width;
+        const double searchRadius = physical ? radius + offset : radius;
+        if (dx * dx + dy * dy + dz * dz >= searchRadius * searchRadius)
+            continue;
+        double distance;
+        bool ahead;
+        if (there.road == pos.road) {
+            if ((there.m_24 ^ pos.m_24) & 1)
+                continue;
+            distance = Road_DistanceBetween((BYTE*)g_roadEdges[pos.road], pos, there);
+            PositionId start = pos;
+            ahead = (pos.m_24 & 1) ? Pos_Before(&there, 0, start) : Pos_Before(&start, 0, there);
+        } else {
+            distance = Traffic_NextEdgeDistance(player + 8, pos, there);
+            ahead = distance >= 0;
+            if (!ahead)
+                distance = Traffic_NextEdgeDistance(other, there, pos);
+        }
+        if (distance < 0)
+            continue;
+        if (physical) {
+            // The physical driver's projected road position can be tens of metres
+            // away from its body. Measure from the centre of the receiving lane.
+            DVec3 tangent;
+            Ai__GetTangent(&tangent, pos);
+            double length = x87_sqrt(tangent.x * tangent.x + tangent.y * tangent.y);
+            if (length <= 0)
+                continue;
+            double rightX = tangent.y / length, rightY = -tangent.x / length;
+            dx -= offset * rightX;
+            dy -= offset * rightY;
+            double lateral = dx * rightX + dy * rightY;
+            if (otherLane == 4096 && (lateral < -0.5 * width || lateral > 0.5 * width))
+                continue;
+            ahead = dx * tangent.x + dy * tangent.y > 0;
+            distance = x87_sqrt(dx * dx + dy * dy + dz * dz);
+        }
+        double free = distance - g_pushRange66c760;
+        if (free <= 0) {
+            // A stopped receiving car can itself be waiting for our body on a bend.
+            // Keep following the current lane at walking speed until a gap opens.
+            // Lateral steering calls this function with allowStraightCrawl disabled.
+            const DVec3& velocity = F(DVec3, other, 344);
+            if (allowStraightCrawl && !ahead && !physical && there.road == pos.road &&
+                velocity.x * velocity.x + velocity.y * velocity.y < 0.01 &&
+                Traffic_IsSoleLaneBlocker(player, (BYTE*)it, nextLane)) {
+                if (travel > 0.5)
+                    travel = 0.5;
+                continue;
+            }
+            return 0;
+        }
+        if (ahead && free < travel)
+            travel = free;
+    }
+    return travel;
+}
+
+extern "C" int __cdecl Traffic_CommandedLane(BYTE* player);
+
+extern "C" double __cdecl Traffic_FrontReach(BYTE* player);
+
+static double Traffic_RoadWidth(PositionId pos)
+{
+    RoomInfo info = {};
+    Road_GetRoadParameters(pos, &info);
+    return F(double, &info, 8);
+}
+
+// At a lateral entrance the through lane is offset from the node. Waiting
+// at the centreline can leave the turning car's nose inside through traffic.
+static double Traffic_SideRoadStep(BYTE* driver, PositionId pos, double step, double fraction, double dt)
+{
+    RoadEdge* edge = g_roadEdges[pos.road];
+    RoadNode* junction = pos.m_24 & 1 ? edge->from : edge->to;
+    const DVec3& centre = F(DVec3, junction, 48);
+    const DVec3& here = F(DVec3, driver, 304);
+    double dx = here.x - centre.x, dy = here.y - centre.y;
+    constexpr double approachRange = 60.0;
+    if (dx * dx + dy * dy > approachRange * approachRange)
+        return step;
+    BYTE* player = F(BYTE*, driver, 96);
+    if (F(BYTE, player, 496) || (Player_Flags(player) & (1 | 0x4000 | 0x80000 | 0x8000000)))
+        return step;
+    const Hop* hop = Traffic_NextHop(player, pos, edge, junction);
+    if (!hop)
+        return step;
+    RoadEdge* out = hop->edge;
+    PositionId entry;
+    if (out->from == junction)
+        Road_EdgeStart(&entry, out);
+    else if (out->to == junction)
+        Road_EdgeEnd(&entry, out);
+    else
+        return step;
+    entry.m_24 = hop->dir;
+    double width = Traffic_RoadWidth(entry);
+    if (width <= Traffic_RoadWidth(pos) + 1.0)
+        return step;
+    DVec3 tangent, turn;
+    Ai__GetTangent(&tangent, pos);
+    Ai__GetTangent(&turn, entry);
+    double length = x87_sqrt((tangent.x*tangent.x + tangent.y*tangent.y) * (turn.x*turn.x + turn.y*turn.y));
+    double cross = x87_fabs(tangent.x*turn.y - tangent.y*turn.x);
+    if (length <= 0 || cross <= 0)
+        return step;
+    PositionId node;
+    Position_InitNode(&node, 0, junction->id);
+    double toNode = Road_DistanceBetween((BYTE*)edge, pos, node);
+    double nose = Traffic_FrontReach(player);
+    double line = (0.5 * width + 1.0) * length / cross + nose;
+    // At a shallow merge the stop line may be outside the approach.
+    // Once the nose has passed a valid line, clear the conflict area.
+    if (line > approachRange || toNode < line - 1.0)
+        return step;
+    double approachSpeed = step / dt;
+    double conflictTime = 2.0 + (width + nose) / (approachSpeed > 4.0 ? approachSpeed : 4.0);
+    PlayerListNode* head = (PlayerListNode*)g_players;
+    for (PlayerListNode* it = head->next; it != head; it = it->next) {
+        BYTE* other = Player_OfIt(it);
+        if (!other || other == driver)
+            continue;
+        PositionId there = F(PositionId, other, 32);
+        if (there.road < 0 || there.road == pos.road)
+            continue;
+        const DVec3& at = F(DVec3, other, (F(BYTE, other, 88) & 1) ? 616 : 304);
+        double ox = at.x - centre.x, oy = at.y - centre.y;
+        if (ox*ox + oy*oy > 160.0 * 160.0)
+            continue;
+        RoadEdge* otherEdge = g_roadEdges[there.road];
+        if (otherEdge == out) {
+            if (((there.m_24 ^ hop->dir) & 1) ||
+                Road_DistanceBetween((BYTE*)out, node, there) > Traffic_QueueSpacing(player, (BYTE*)it, g_pushRange66c760))
+                continue;
+        } else {
+            if ((there.m_24 & 1 ? otherEdge->from : otherEdge->to) != junction)
+                continue;
+            const Hop* next = Traffic_NextHop((BYTE*)it, there, otherEdge, junction);
+            if (!next || next->edge != out || ((next->dir ^ hop->dir) & 1) ||
+                Traffic_RoadWidth(there) < width - 1.0)
+                continue;
+            DVec3 through;
+            Ai__GetTangent(&through, there);
+            double dot = through.x*turn.x + through.y*turn.y;
+            if (dot <= 0 || dot*dot < 0.85*0.85 * (through.x*through.x + through.y*through.y) *
+                                                   (turn.x*turn.x + turn.y*turn.y))
+                continue;
+            const DVec3& v = F(DVec3, other, 344);
+            double speed = x87_sqrt(v.x*v.x + v.y*v.y);
+            double distance = Road_DistanceBetween((BYTE*)otherEdge, there, node);
+            if (distance > Traffic_FrontReach((BYTE*)it) + speed * conflictTime)
+                continue;
+        }
+        double free = toNode - line;
+        if (free <= 0)
+            return 0;
+        if (free * fraction < step)
+            return free * fraction;
+    }
+    return step;
+}
+
+extern "C" double __cdecl Traffic_ResumeStep(BYTE* player, double step, double dt);
+
+static double Traffic_FollowingStep(BYTE* driver, double step)
+{
+    const PositionId pos = F(PositionId, driver, 32);
+    const int lane = F(int, driver, 876);
+    if (step <= 0 || pos.road < 0 || lane == 4096 || g_pushRange66c760 <= 0 ||
+        !Ai_UsesRoadTraffic(F(BYTE*, driver, 96)))
+        return step;
+
+    const double dt = Ai_Clock() - g_lastSpeedTime68d0f0;
+    if (dt <= 0)
+        return step;
+    // Close a free gap over half a second. Even a long tick may use only the free distance.
+    const double fraction = dt < 0.5 ? dt / 0.5 : 1.0;
+    step = Traffic_ResumeStep(F(BYTE*, driver, 96), step, dt);
+    step = Traffic_SideRoadStep(driver, pos, step, fraction, dt);
+    // Leave a little more than the acceptance distance for a signalling
+    // neighbour so the available merge gap stays open as both cars update.
+    const double mergeSpacing = g_pushRange66c760 + 2.0;
+    const DVec3& here = F(DVec3, driver, 304);
+    RoadEdge* edge = g_roadEdges[pos.road];
+    const bool reverse = (pos.m_24 & 1) != 0;
+    PlayerListNode* head = (PlayerListNode*)g_players;
+    bool beforeDriver = true;
+    for (PlayerListNode* it = head->next; it != head; it = it->next) {
+        BYTE* other = Player_OfIt(it);
+        if (other == driver) {
+            beforeDriver = false;
+            continue;
+        }
+        if (!other)
+            continue;
+        int otherLane = F(int, other, 876);
+        bool merging = otherLane != lane;
+        if (merging && (otherLane == 4096 || (F(BYTE, other, 88) & 1) ||
+                        (otherLane != lane - 1 && otherLane != lane + 1)))
+            continue;
+        PositionId lead = F(PositionId, other, 32);
+        if (lead.road < 0)
+            continue;
+        if (lead.road == pos.road) {
+            if ((lead.m_24 ^ pos.m_24) & 1)
+                continue;
+        } else {
+            RoadNode* exitNode = reverse ? edge->from : edge->to;
+            RoadEdge* next = g_roadEdges[lead.road];
+            if (((lead.m_24 & 1) ? next->to : next->from) != exitNode)
+                continue;
+        }
+        // Merge acceptance and courtesy use their own front and rear checks.
+        const double spacing = merging ? mergeSpacing :
+            Traffic_QueueSpacing(driver - 8, (BYTE*)it, g_pushRange66c760);
+        const double lookAhead = spacing + step / fraction;
+        const DVec3& there = F(DVec3, other, (F(BYTE, other, 88) & 1) ? 616 : 304);
+        double dx = there.x - here.x, dy = there.y - here.y, dz = there.z - here.z;
+        if (dx * dx + dy * dy + dz * dz > lookAhead * lookAhead)
+            continue;
+        if (merging) {
+            int command = Traffic_CommandedLane((BYTE*)it);
+            if (command < 0 || (lane > otherLane ? command < lane : command > lane))
+                continue;
+        }
+
+        double distance;
+        if (lead.road == pos.road) {
+            // A loaded overlap has no geometric leader. Yield to physical cars
+            // and otherwise keep list order until the first car pulls away.
+            if (lead.object == pos.object && lead.segment == pos.segment && lead.t == pos.t && lead.node == pos.node) {
+                if (merging)
+                    continue;
+                if (beforeDriver || (F(BYTE, other, 88) & 1))
+                    return 0;
+                continue;
+            }
+            PositionId start = pos;
+            if (!(reverse ? Pos_Before(&lead, 0, start) : Pos_Before(&start, 0, lead)))
+                continue;
+            distance = Road_DistanceBetween((BYTE*)edge, pos, lead);
+        } else {
+            distance = Traffic_NextEdgeDistance(driver, pos, lead);
+            if (distance < 0)
+                continue;
+        }
+        // A car already alongside or inside the acceptance distance clears
+        // the entrance first. Stopping it there would trap both drivers.
+        if (merging && distance < g_pushRange66c760)
+            continue;
+        double gap = distance - spacing;
+        if (gap <= 0)
+            return 0;
+        if (gap * fraction < step)
+            step = gap * fraction;
+    }
+    return step;
+}
+
+// [FUN_41ae60] End a finished hire or sale, take a due order and advance a free driver.
 extern "C" int __cdecl Ai_ProcessMove(int player)
 {
     Trace_EnterBuffered((const char*)s_processMove);
@@ -17950,6 +19036,8 @@ extern "C" int __cdecl Ai_ProcessMove(int player)
         Player_EndDealOf((BYTE*)player);
     if (!(F(BYTE, p, 96) & 1) && !(char)Player_Flag4((BYTE*)player)) {
         double d = Ai_PrescribeAdvance(player);
+        d = FreightRivalStep(p, d);
+        d = Traffic_FollowingStep(p + 8, d);
         Ai_AdvancePlayer((BYTE*)player, &d);
         Ai_PlayerEvent(p, 4, 0);
     }
@@ -18473,11 +19561,11 @@ extern "C" void __cdecl Ai_RescheduleLoadTask()
         if (!(now > F(double, x, 16)))
             F(double, x, 16) = now - F(double, x, 24) * g_64b5a0;
     }
-    g_loadTick68d13c = 200;
-    g_loadRadius68d128 = 0;
-    g_loadDone68d130 = 0;
+    g_vehicleResourceScanCounter = 200;
+    g_vehicleResourceRetentionRadius = 0;
+    g_vehicleResourcesInitialized = 0;
     r_66c60a = 1;
-    g_loadNear68d138 = 0;
+    g_limitResourceLoadsNearJam = 0;
     Ai_ReUncontradict();
 }
 
@@ -18765,6 +19853,16 @@ extern "C" void __cdecl Player_Call471ec0(int player);
 extern "C" void __cdecl Present_Destroy(BYTE* id);
 extern "C" void FUN_41ef10(); KING_ALIAS("_FUN_41ef10", "_Present_Destroy")    // destroys a present (present)
 
+static void FinishRaceForPickup(BYTE* record)
+{
+    int kind = F(DWORD, record, 8) & 0xf0;
+    if (kind == 0x10)
+        return;
+    BYTE* trailer = F(BYTE*, record, 20);
+    bool emptyTrailer = kind == 0x20 && trailer && F(BYTE*, trailer, 28) == F(BYTE*, trailer, 32);
+    HumanFinished(emptyTrailer);
+}
+
 // [FUN_41f0d0] _pickPresent(PlayerId player, PresentId present): a non-race present ends the human's race;
 // one holding an order (flag 0x20) replaces the player's trailer order (+520) and starts its first order's
 // timer; then its spot (+108) is freed and the present destroyed
@@ -18782,8 +19880,7 @@ extern "C" void __cdecl Ai_PickPresent(int player, int present)
     }
     Player_IsHuman((BYTE*)player);
     BYTE* rec = F(BYTE*, (BYTE*)present, 8);
-    if ((F(DWORD, rec, 8) & 0xf0) != 16)
-        Ai_HumanFinished();
+    FinishRaceForPickup(rec);
     DWORD fl = F(DWORD, F(BYTE*, (BYTE*)present, 8), 8);
     if (fl & 128) {
         AiError(0, 1, s_mainFile, s_mainId, 6870, s_pickParked66d770, &g_aiEmpty, &g_aiEmpty);
@@ -18837,8 +19934,7 @@ extern "C" void __cdecl Ai_PickPresentLater(int player, int present)
         AiError(33, 100, s_mainFile, s_mainId, 6936, s_invalidId, s_presentId66d64c, g_text77e5e0);
     }
     Player_IsHuman((BYTE*)player);
-    if ((F(DWORD, F(BYTE*, (BYTE*)present, 8), 8) & 0xf0) != 16)
-        Ai_HumanFinished();
+    FinishRaceForPickup(F(BYTE*, (BYTE*)present, 8));
     if (F(BYTE, F(BYTE*, (BYTE*)present, 8), 8) & 128)
         AiError(0, 1, s_mainFile, s_mainId, 6952, s_pickParked66d770, &g_aiEmpty, &g_aiEmpty);
     else {
@@ -20072,7 +21168,7 @@ extern "C" double __cdecl Ai_PrescribeAdvance(int player)
         Buf_AppendString(&g_trace, 0, (const char*)s_prescribeAdvance);
         return res;
     }
-    double s = 13.88888888888889;
+    double s = kTrafficCruiseSpeed;
     if (g_64b6e8 < g_humanSpeed66c6a0)
         s = g_humanSpeed66c6a0;
     double x = F(int, p, 84) == -1 ? g_zero64b678 : Vehicle_Value4cd730(F(int, p, 84));
@@ -20080,22 +21176,29 @@ extern "C" double __cdecl Ai_PrescribeAdvance(int player)
     if ((char)Player_RefreshFlagsAndGetRacerByte((BYTE*)player) && !(F(DWORD, p, 96) & 0x1000000)) {
         double lead;
         bool humanAhead = Ai_HumanLead(p, &lead);
-        double gapFraction = (lead < 0 ? -lead : lead) / g_raceFullAdjustmentGap;
-        if (!(gapFraction >= g_zero64b678))
-            gapFraction = g_zero64b678;
-        else if (gapFraction > g_64b670)
-            gapFraction = g_64b670;
-        if (humanAhead) {
-            s = (g_raceTrailingSpeedGain * gapFraction + g_64b670) * g_humanSpeed66c6a0;
-            if (!g_68d188 && !F(BYTE, p, 512))
-                Ai_RetraceCompetitorRegular(player);
+        if (FreightRoadRacer(p)) {
+            // A legacy save can still contain the chase waypoint. Removing id 2
+            // updates the route only when that waypoint exists.
+            Player_RemoveWaypoint(p, 2);
+            s = FreightRoadPace(p);
         } else {
-            s = (g_64b670 - g_raceLeadingSpeedCut * gapFraction) * g_humanSpeed66c6a0;
-            if (!g_68d188 && F(BYTE, p, 512))
-                Ai_RetraceCompetitorRegular(player);
+            double gapFraction = (lead < 0 ? -lead : lead) / g_raceFullAdjustmentGap;
+            if (!(gapFraction >= g_zero64b678))
+                gapFraction = g_zero64b678;
+            else if (gapFraction > g_64b670)
+                gapFraction = g_64b670;
+            if (humanAhead) {
+                s = (g_raceTrailingSpeedGain * gapFraction + g_64b670) * g_humanSpeed66c6a0;
+                if (!g_68d188 && !F(BYTE, p, 512))
+                    Ai_RetraceCompetitorRegular(player);
+            } else {
+                s = (g_64b670 - g_raceLeadingSpeedCut * gapFraction) * g_humanSpeed66c6a0;
+                if (!g_68d188 && F(BYTE, p, 512))
+                    Ai_RetraceCompetitorRegular(player);
+            }
+            if (!(s >= g_raceMinimumSpeed))
+                s = g_raceMinimumSpeed;
         }
-        if (!(s >= g_raceMinimumSpeed))
-            s = g_raceMinimumSpeed;
         F(BYTE, p, 512) = humanAhead;
     }
     if (F(int, p, 92) == 5)
@@ -20926,12 +22029,12 @@ extern "C" int __cdecl Ai_PrepareVehicleOrder(int player, int dealer, const char
 // ---------------------------------------------------------------------------
 // Batch 32: the AI's periodic player check
 
-KING_VAR(double, q32_near64b6a0, 64b6a0)
-KING_VAR(double, q32_farVeh66c740, 66c740)
-KING_VAR(double, q32_idle64b750, 64b750)
-KING_VAR(double, q32_far66c748, 66c748)
-KING_VAR(double, q32_angle64b748, 64b748)
-KING_VAR(double, q32_radius66c738, 66c738)
+KING_VAR(double, kAmbientNearDistance, 64b6a0)
+KING_VAR(double, kLoadedAmbientKeepDistance, 66c740)
+KING_VAR(double, kAmbientIdleTimeout, 64b750)
+KING_VAR(double, kAmbientRemovalDistance, 66c748)
+KING_VAR(double, kAmbientSpawnAngleUnit, 64b748)
+KING_VAR(double, kStockAmbientSpawnClearance, 66c738)
 KING_VAR(double, q32_size64b740, 64b740)
 KING_VAR(double, q32_kind2_64b6e0, 64b6e0)
 KING_VAR(double, q32_kind3_64b738, 64b738)
@@ -20939,12 +22042,29 @@ KING_VAR(double, q32_chance64b730, 64b730)
 
 extern "C" {
 
+// A local queue can suppress nearby ambient traffic. Store coordinates
+// rather than vehicle pointers because these drivers can be streamed out.
+static std::vector<DVec3> trafficJamLocations;
+
+extern "C" bool __cdecl Traffic_NearJam(BYTE* driver)
+{
+    DVec3 p;
+    Player_CopyWorldPosition(&p, driver);
+    const double radius = kAmbientNearDistance;
+    for (const DVec3& jam : trafficJamLocations) {
+        const double x = jam.x - p.x, y = jam.y - p.y, z = jam.z - p.z;
+        if (x * x + y * y + z * z < radius * radius)
+            return true;
+    }
+    return false;
+}
+
 // [$L_420ed0] the task run every period: marks the parked players too far
 // from the current one (or idle too long) with 0x20000 and removes them, then
 // now and then adds a new player at a free spot about a radius away
 void __cdecl Ai_CheckPlayersNear()
 {
-    if (!g_loadDone68d130)
+    if (!g_vehicleResourcesInitialized)
         return;
     BYTE* cur;
     Player_FromId((int*)&cur);
@@ -20963,7 +22083,7 @@ void __cdecl Ai_CheckPlayersNear()
         if (!(veh != -1 && Vehicle_Exists(veh))) {
             const DVec3* s = (const DVec3*)Player_CopyWorldPosition(st, it);
             double x = s->x - at.x, y = s->y - at.y, z = s->z - at.z;
-            if (x87_sqrt(x * x + y * y + z * z) < q32_near64b6a0)
+            if (x87_sqrt(x * x + y * y + z * z) < kAmbientNearDistance)
                 mark = true;
         }
         if (!mark) {
@@ -20972,31 +22092,32 @@ void __cdecl Ai_CheckPlayersNear()
             if (veh != -1 && Vehicle_Exists(veh)) {
                 const DVec3* s = (const DVec3*)Player_CopyWorldPosition(st, it);
                 double x = s->x - at.x, y = s->y - at.y, z = s->z - at.z;
-                if (!(x87_sqrt(y * y + z * z + x * x) > q32_farVeh66c740))
+                if (!(x87_sqrt(y * y + z * z + x * x) > kLoadedAmbientKeepDistance))
                     check = false;
             }
             if (check) {
                 double now = AI_Now();
-                if (now - F(double, AI_ListData(it), 944) > q32_idle64b750) {
+                if (now - F(double, AI_ListData(it), 944) > kAmbientIdleTimeout) {
                     mark = true;
                 } else {
                     const DVec3* s = (const DVec3*)Player_CopyWorldPosition(st, it);
                     double x = s->x - at.x, y = s->y - at.y, z = s->z - at.z;
-                    mark = x87_sqrt(y * y + z * z + x * x) > q32_far66c748;
+                    mark = x87_sqrt(y * y + z * z + x * x) > kAmbientRemovalDistance;
                 }
             }
         }
         if (mark)
             F(DWORD, AI_ListData(it), 88) |= 0x20000;
     }
-    if (g_loadNear68d138) {
+    if (g_limitResourceLoadsNearJam) {
         for (BYTE* it = *(BYTE**)g_players; it != (BYTE*)g_players; it = *(BYTE**)it) {
             if (!AI_ListData(it) || F(int, AI_ListData(it), 84) != 8)
                 continue;
             int veh = F(int, AI_ListData(it), 76);
             if (veh != -1 && Vehicle_Exists(veh))
                 continue;
-            F(DWORD, AI_ListData(it), 88) |= 0x20000;
+            if (Traffic_NearJam(it))
+                F(DWORD, AI_ListData(it), 88) |= 0x20000;
         }
     }
     for (;;) {
@@ -21007,7 +22128,7 @@ void __cdecl Ai_CheckPlayersNear()
             break;
         Ai_RemovePlayer(it);
     }
-    if (g_loadNear68d138)
+    if (g_limitResourceLoadsNearJam)
         return;
     if (F(int, g_68cca8, 32) >= F(int, g_68cf28, 32))
         return;
@@ -21029,15 +22150,22 @@ void __cdecl Ai_CheckPlayersNear()
     int room = info.m_36;
     PositionId pos;
     bool found = false;
+    // An ambient driver's first position is selected by road projection.
+    // A longer sampling ray alone does not prevent the projection returning
+    // to a road beside the player. Check the projected position as well.
+    constexpr double minimumSoloSpawnDistance = 350.0;
+    constexpr double soloSpawnSearchDistance = 560.0;
+    const bool refined = refineAmbientTraffic && !g_68d188;
+    const double minimumSpawnDistance = refined ? minimumSoloSpawnDistance : kStockAmbientSpawnClearance;
+    const double sampleRadius = refined ? soloSpawnSearchDistance : 2.0 * kStockAmbientSpawnClearance;
     for (int k = 0; k < 8 && !found; k++) {
         unsigned r = AiRandom();
-        double a = (double)(__int64)(r % 628318) * q32_angle64b748;
+        double a = (double)(__int64)(r % 628318) * kAmbientSpawnAngleUnit;
         double c = x87_cos(a);
         double s = x87_sin(a);
-        double R = q32_radius66c738;
         DVec3 v;
-        v.x = R * c + R * c + at.x;
-        v.y = s * R + s * R + at.y;
+        v.x = sampleRadius * c + at.x;
+        v.y = s * sampleRadius + at.y;
         v.z = 0.0 + at.z;
         PositionId tmp;
         pos = *Ai_GetPositionIdEx(&tmp, room, &v);
@@ -21047,7 +22175,8 @@ void __cdecl Ai_CheckPlayersNear()
         DVec3 p;
         Road_PointOf(&p, pos);
         double x = p.x - at.x, y = p.y - at.y, z = p.z - at.z;
-        if (!(x87_sqrt(x * x + y * y + z * z) < R))
+        const double distance = x87_sqrt(x * x + y * y + z * z);
+        if (!(distance < minimumSpawnDistance) && (!refined || distance <= kAmbientRemovalDistance))
             found = true;
     }
     if (!found)
@@ -21473,8 +22602,13 @@ extern "C" void __cdecl Task_FormOrders()
             if (F(BYTE, e, 4) & 9)
                 continue;
             for (int j = 0; j < 2; j++)
-                if (!F(BYTE*, e, 8 + j * 4))
+                if (!F(BYTE*, e, 8 + j * 4)) {
                     Ai_NewGoods((BYTE**)(e + 8 + j * 4), e, (BYTE*)*t, j);
+                    BYTE* offer=F(BYTE*,e,8+j*4);
+                    if (gradualFreightRivals && !g_68d188 && offer)
+                        freight_admission::Posted(int(t-g_towns),int(e-F(BYTE*,town,28))/16,j,
+                                                  Ai_Clock(),F(double,offer,16));
+                }
             town = (BYTE*)*t;
         }
     }
@@ -21562,7 +22696,8 @@ extern "C" bool __cdecl Player_Check4207f0(int player) { return (char)Player_AtT
 // another one
 extern "C" void __cdecl Task_TrafficJam()
 {
-    g_loadNear68d138 = 0;
+    trafficJamLocations.clear();
+    g_limitResourceLoadsNearJam = 0;
     BYTE* v[3];
     Players_SlowList(v, *(BYTE**)g_players, (BYTE*)g_players);
     if ((unsigned)((v[1] - v[0]) >> 2) > 2) {
@@ -21586,10 +22721,16 @@ extern "C" void __cdecl Task_TrafficJam()
                     count++;
                 }
             }
-        for (BYTE** i = (BYTE**)v[0]; i != (BYTE**)v[1]; i++)
+        for (BYTE** i = (BYTE**)v[0]; i != (BYTE**)v[1]; i++) {
+            if (count > 2 && (F(DWORD, *i, 96) & 2)) {
+                DVec3 position;
+                Player_CopyWorldPosition(&position, *i);
+                trafficJamLocations.push_back(position);
+            }
             F(DWORD, *i, 96) &= ~2u;
+        }
         if (count > 2)
-            g_loadNear68d138 = 1;
+            g_limitResourceLoadsNearJam = 1;
     }
     int cap = (int)(v[2] - v[0]) >> 2;
     if (cap)
@@ -24735,6 +25876,104 @@ KING_VAR(double, g_ringMinutesPerSecond, 64b800)
 KING_VAR(double, g_ringSecondsPerMinute, 64b7f8)
 KING_VAR(BYTE**, g_sgNodes, 68cf00)
 extern "C" int* __cdecl Players_FindRingFallbackCandidate(int* out, int a, int b);
+
+// Read by the information kiosk when its order sheet opens.
+extern "C" int __cdecl Ai_KioskRingStatus(int* minutes)
+{
+    double remaining = (g_ringCountdownStart + g_ringCountdownSeconds - AI_Now()) * g_ringMinutesPerSecond;
+    *minutes = g_ringRacePhase == RingCountdown && remaining > 0. ? (int)std::ceil(remaining) : 0;
+    return g_ringRacePhase;
+}
+
+extern "C" int __cdecl Ai_KioskRingBoard(int* seconds, int* opponents)
+{
+    double remaining = (g_ringCountdownStart + g_ringCountdownSeconds - AI_Now()) *
+                       g_ringMinutesPerSecond * 60.;
+    *seconds = g_ringRacePhase == RingCountdown && remaining > 0. ? int(std::ceil(remaining)) : 0;
+    *opponents = int(g_vec68cf64 - g_vec68cf60);
+    return g_ringRacePhase;
+}
+
+extern "C" int __cdecl Ai_KioskHireOffers(int townId, KioskHireOffer* offers, int capacity)
+{
+    if (!offers || capacity <= 0) return 0;
+    int origin, node;
+    Town_ById(&origin, townId);
+    if (origin < 0 || origin >= g_townsEnd - g_towns) return 0;
+    Town_ResolveRoadNodeId(&node, (BYTE*)g_towns[origin]);
+    if (!ValidNode(node)) return 0;
+    PositionId from;
+    PositionInit(&from, node);
+    std::vector<BYTE*> drivers;
+    std::vector<int> nodes;
+    for (void** market = g_68cc98; market != g_68cc9c; ++market) {
+        BYTE* begin = F(BYTE*, *market, 28);
+        BYTE* end = F(BYTE*, *market, 32);
+        for (BYTE* bay = begin; bay != end; bay += 36) {
+            BYTE* driver = F(BYTE*, bay, 8);
+            if (!(F(DWORD, bay, 4) & 2) || !driver || driver == (BYTE*)g_players ||
+                F(int, driver, 100) != 257 || !(F(DWORD, driver, 96) & 0x400) ||
+                F(PositionId, driver, 40).node != F(int, bay, 0) || F(BYTE*, driver, 176) != (BYTE*)g_players ||
+                F(int, driver, 120) != market - g_68cc98 || F(int, driver, 124) != (bay - begin) / 36 ||
+                !ValidNode(F(int, bay, 0))) continue;
+            drivers.push_back(driver);
+            nodes.push_back(F(int, bay, 0));
+        }
+    }
+    double best;
+    std::vector<double> distances;
+    if (NearestHireDestination(from, nodes, best, &distances) < 0) return 0;
+    std::vector<int> order;
+    for (int i = 0; i < int(nodes.size()); ++i)
+        if (distances[nodes[i]] < s_noRoute) order.push_back(i);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        return distances[nodes[a]] < distances[nodes[b]];
+    });
+    int markets[2] = {-1, -1};
+    int perMarket[2] = {};
+    int count = 0;
+    for (int index : order) {
+        BYTE* nearest = drivers[index];
+        KioskHireOffer offer;
+        offer.market = F(int, nearest, 120);
+        int group = 0;
+        while (group < 2 && markets[group] >= 0 && markets[group] != offer.market) ++group;
+        if (group == 2 || perMarket[group] == 4) continue;
+        offer.metres = distances[nodes[index]];
+        int place = FirstHireTown(F(PositionId, nearest, 40));
+        if (place < 0) continue;
+        offer.name = F(const char*, nearest, 272); // Same display name as the hiring panel.
+        offer.town = Town_MapLabel(place);
+        int centre;
+        Town_ResolveRoadNodeId(&centre, (BYTE*)g_towns[place]);
+        const auto& a = F(DVec3,g_roadNodes[centre],48);
+        const auto& b = F(DVec3,g_roadNodes[F(PositionId,nearest,40).node],48);
+        double dx = b.x-a.x, dy = b.y-a.y;
+        // The map projects +X to the right and +Y up. Sector zero is east.
+        offer.sector = dx*dx + dy*dy < 250.*250. ? -1 :
+            (int(std::floor(std::atan2(dy,dx)*1.2732395447351627 + 8.5)) & 7);
+        double remaining = (F(double,nearest,112)-AI_Now())*g_ringMinutesPerSecond;
+        offer.waitMinutes = remaining > 0. && remaining < 10000. ? int(remaining) : 0;
+        if (!offer.name || !*offer.name || !offer.town) continue;
+        markets[group] = offer.market;
+        ++perMarket[group];
+        offers[count++] = offer;
+        if (count == capacity) break;
+    }
+    return count;
+}
+
+extern "C" bool __cdecl Ai_KioskNearestHire(int townId, const char** name, const char** town, double* metres, int* sector, int* waitMinutes)
+{
+    KioskHireOffer offer;
+    if (!Ai_KioskHireOffers(townId, &offer, 1)) return false;
+    *name = offer.name;
+    *town = offer.town;
+    *metres = offer.metres;
+    *sector = offer.sector;
+    *waitMinutes = offer.waitMinutes;
+    return true;
+}
 
 static void Sg_Clear(BYTE* b)
 {

@@ -5,6 +5,7 @@
 // file streams, the font metrics and text drawing.
 
 #include "king.h"
+#include "company_panel.h"
 #include "outline_sphere.h"
 #include <mmsystem.h>
 
@@ -1513,8 +1514,196 @@ static bool Font_PixelSet(int type, BYTE* p)
     return *(WORD*)p != 0;
 }
 
+#include "lcd_text.h"
+
+static BYTE* UploadFontAtlas(BYTE* image, bool optional)
+{
+    DWORD desc[31] = {124, 7};
+    desc[2] = F(WORD, image, 22);
+    desc[3] = F(WORD, image, 20);
+    desc[26] = 2048; // DDSCAPS_SYSTEMMEMORY
+    BYTE* surface = nullptr;
+    long hr = Fw_ComCall(g_fwD3d, 24, desc, &surface, 0);
+    if (hr || !surface) {
+        if (!optional) Sys_Fatal(hr ? Dd_ErrorText(hr, (char*)s_6834b4) : s_6834e8, 0);
+        return nullptr;
+    }
+    DWORD key[2] = {};
+    hr = Fw_ComCall(surface, 116, 8, key);
+    DWORD lock[31] = {124, 8387054};
+    int stride = desc[3] * Dd_BitDepth();
+    if (!(optional && hr) && !Fw_ComCall(surface, 100, (void*)0, lock, 1, 0)) {
+        bool valid = lock[9] && lock[4] >= (DWORD)stride;
+        if (valid)
+            for (DWORD row = 0; row < desc[2]; ++row)
+                memcpy((BYTE*)lock[9] + row*lock[4], F(BYTE*, image, 8) + row*stride, stride);
+        hr = Fw_ComCall(surface, 128, 0);
+        if (valid && !hr) return surface;
+    }
+    Fw_ComCall(surface, 8);
+    if (!optional) Sys_Log((char*)s_6834d4, 0);
+    return nullptr;
+}
+
+// The texture object retains its stock dimensions for hit testing and clipping.
+namespace {
+struct PanelArtLevel {
+    char name[96];
+    int height, w, h;
+    BYTE* surface;
+};
+PanelArtLevel artLevels[32]={};
+unsigned artCursor=0;
+
+BYTE* LoadPanelArt(const char* name,int height,int w,int h,int* ow,int* oh)
+{
+    char path[144];
+    sprintf(path,"lcd/art/%d/%s",height,name);
+    FILE* file=fopen(path,"rb");
+    if (!file) return nullptr;
+    char tag[4]; WORD fields[5];
+    if (fread(tag,1,4,file)!=4 || memcmp(tag,"UIP1",4) ||
+        fread(fields,2,5,file)!=5 || fields[0]!=w || fields[1]!=h ||
+        fields[2]!=MulDiv(w,height,768) || fields[3]!=MulDiv(h,height,768) ||
+        (fields[4]!=15 && fields[4]!=16) || !fields[2] || !fields[3] ||
+        unsigned(fields[2])*fields[3]>16000000) { fclose(file); return nullptr; }
+    // Bound the system-memory surfaces in the 32-bit process, including UHD plates.
+    const unsigned budget=64u*1024*1024;
+    unsigned required=unsigned(fields[2])*fields[3]*4;
+    unsigned resident=0;
+    for (const auto& entry:artLevels)
+        if (entry.surface) resident+=unsigned(entry.w)*entry.h*4;
+    for (unsigned i=0;i<32 && required+resident>budget;++i) {
+        auto& entry=artLevels[(artCursor+i)%32];
+        if (!entry.surface) continue;
+        resident-=unsigned(entry.w)*entry.h*4;
+        Fw_ComCall(entry.surface,8);
+        entry=PanelArtLevel{};
+    }
+    DWORD desc[31]={124,7};
+    desc[2]=fields[3]; desc[3]=fields[2]; desc[26]=2048;
+    BYTE* surface=nullptr;
+    if (Fw_ComCall(g_fwD3d,24,desc,&surface,0) || !surface) {fclose(file);return nullptr;}
+    DWORD key[2]={}, lock[31]={124,8387054};
+    const char* ext=strrchr(name,'.');
+    const bool masked=ext && !_stricmp(ext,".msk");
+    bool ok=false;
+    if ((!masked || !Fw_ComCall(surface,116,8,key)) && !Fw_ComCall(surface,100,(void*)0,lock,1,0)) {
+        const int bytes=lock[21]/8;
+        ok=lock[9] && ((bytes==2 && (lock[22]==0xf800 || lock[22]==0x7c00)) ||
+                       (bytes==4 && lock[22]==0xff0000)) && lock[4]>=unsigned(fields[2]*bytes);
+        WORD* row=new WORD[fields[2]];
+        for (int y=0;ok && y<fields[3];++y) {
+            ok=fread(row,2,fields[2],file)==fields[2];
+            if (!ok) break;
+            BYTE* dst=(BYTE*)lock[9]+y*lock[4];
+            for (int x=0;x<fields[2];++x) {
+                unsigned v=row[x], gmax=fields[4]==16 ? 63 : 31;
+                unsigned r=(v>>(fields[4]==16 ? 11 : 10))&31,g=(v>>5)&gmax,b=v&31;
+                if (bytes==4) ((DWORD*)dst)[x]=(r*255/31<<16)|(g*255/gmax<<8)|(b*255/31);
+                else ((WORD*)dst)[x]=lock[22]==0xf800 ? (r<<11)|(g*63/gmax<<5)|b : (r<<10)|(g*31/gmax<<5)|b;
+            }
+        }
+        delete[] row;
+        if (Fw_ComCall(surface,128,0)) ok=false;
+    }
+    fclose(file);
+    if (!ok) {Fw_ComCall(surface,8);return nullptr;}
+    *ow=fields[2];*oh=fields[3];return surface;
+}
+}
+namespace {
+const char* const sheetNames[]={"","matrix","matrix1","matrix2","menu","menublk","large","icon"};
+struct FontSheet {int font,height,step; BYTE* surface; bool nativePixels;};
+FontSheet sheets[32]={};
+unsigned sheetCursor=0;
+FontSheet* SelectSheet(int font,int height,int width,int nativeHeight,float scale)
+{
+    if (font<1 || font>7 || height<1 || height>96) return nullptr;
+    const bool native = font<=3 && (scale==1080.f/768 || scale==1440.f/768 || scale==2160.f/768);
+    const int cacheKey = native ? font+8 : font;
+    for (auto& sheet:sheets)
+        if (sheet.font==cacheKey && sheet.height==height) return sheet.surface ? &sheet : nullptr;
+    FontSheet& sheet=sheets[sheetCursor++%32];
+    if (sheet.surface) Fw_ComCall(sheet.surface,8);
+    sheet=FontSheet{cacheKey,height,0,nullptr,false};
+    char path[64];
+    FILE* file=nullptr;
+    if (native) {
+        sprintf(path,"%s-native-h%d.tga",sheetNames[font],height);
+        file=panel_text::OpenFontAtlas(path);
+        sheet.nativePixels=file!=nullptr;
+    }
+    sprintf(path,font==7 ? "lcd/%s-h%d.tga" : "%s-h%d.tga",sheetNames[font],height);
+    if (!file) file=font==7 ? fopen(path,"rb") : panel_text::OpenFontAtlas(path);
+    if (!file) return nullptr;
+    BYTE header[18];
+    if (fread(header,1,18,file)!=18 || header[12]+256*header[13]<16 ||
+        (header[12]&15) || header[14]+256*header[15]!=16*(height*2+2) ||
+        header[12]+256*header[13]>16*(2*MulDiv(width,height,nativeHeight)+2) ||
+        fseek(file,0,0)) {fclose(file);return nullptr;}
+    BYTE* image=Image_FromFile(file,0,0);
+    fclose(file);
+    if (image && F(BYTE*,image,8) && F(WORD,image,24)==Dd_BitDepth()) {
+        sheet.step=F(WORD,image,20)/16;
+        sheet.surface=UploadFontAtlas(image,true);
+    }
+    if (image) CallVirt(image,0,1);
+    return sheet.surface ? &sheet : nullptr;
+}
+}
+extern "C" void ReleasePanelArt()
+{
+    for (auto& sheet:sheets) {
+        if (sheet.surface) Fw_ComCall(sheet.surface,8);
+        sheet=FontSheet{};
+    }
+    for (auto& level:artLevels) {
+        if (level.surface) Fw_ComCall(level.surface,8);
+        level=PanelArtLevel{};
+    }
+}
+extern "C" void __cdecl Dd_CopySizedSprite(int,int,int,int,int,int,BYTE*,int,int);
+extern "C" BYTE* PanelArtSource(const char* name,int iw,int ih,int height,int* rect,BYTE* original)
+{
+    int sx=rect[0],sy=rect[1],w=rect[2]-sx,h=rect[3]-sy;
+    if (height!=768 && name && strlen(name)<96 &&
+        (!_strnicmp(name,"m16",3) || !_strnicmp(name,"m15",3) ||
+         !_strnicmp(name,"m_16",4) || !_strnicmp(name,"m_15",4)) &&
+        !strstr(name,"..") && !strchr(name,':') && iw && ih &&
+        sx>=0 && sy>=0 && sx+w<=iw && sy+h<=ih) {
+        PanelArtLevel* found=nullptr;
+        for (auto& e:artLevels) if (e.height==height && !_stricmp(e.name,name)) {found=&e;break;}
+        if (!found) {
+            found=&artLevels[artCursor++%32];
+            if (found->surface) Fw_ComCall(found->surface,8);
+            found->surface=nullptr;
+            strcpy(found->name,name);found->height=height;
+            found->surface=LoadPanelArt(name,height,iw,ih,&found->w,&found->h);
+        }
+        if (found->surface) {
+            int l=MulDiv(sx,found->w,iw),t=MulDiv(sy,found->h,ih);
+            int nw=MulDiv(sx+w,found->w,iw)-l,nh=MulDiv(sy+h,found->h,ih)-t;
+            if (nw>0 && nh>0) {
+                rect[0]=l;rect[1]=t;rect[2]=l+nw;rect[3]=t+nh;
+                return found->surface;
+            }
+        }
+    }
+    return original;
+}
+extern "C" void __cdecl DrawPanelArt(int sx,int sy,int dx,int dy,int w,int h,BYTE* image,int dw,int dh,int height)
+{
+    int rect[4]={sx,sy,sx+w,sy+h};
+    // Keyed textures must retain their original key boundary while scaling.
+    BYTE* surface=F(BYTE*,image,72);
+    if (!(F(BYTE,image,52)&8))
+        surface=PanelArtSource(F(char*,image,4),F(WORD,image,20),F(WORD,image,22),height,rect,surface);
+    Dd_CopySizedSprite(rect[0],rect[1],dx,dy,rect[2]-rect[0],rect[3]-rect[1],surface,dw,dh);
+}
+
 // [FUN_5e8e20..$L_5e92dc] loads a font from an image of 16x16 cells: per character the first and end columns of its top row (+16, +12) and 1-bit masks of the other rows (+28); the image itself becomes a surface (+36)
-extern "C" BYTE* __cdecl Font_ReadGlyphAtlas(FILE* stream)
+static BYTE* ReadGlyphAtlas(FILE* stream, const char* name)
 {
     BYTE* f = (BYTE*)operator new(40);
     if (f)
@@ -1533,6 +1722,14 @@ extern "C" BYTE* __cdecl Font_ReadGlyphAtlas(FILE* stream)
     F(int, f, 4) = 0;
     F(int, f, 8) = 255;
     BYTE* img = Image_FromFile(stream, 0, 0);
+    if (FILE* native=lcd_text::OpenSizedAtlas(name,1,F(WORD,img,20),F(WORD,img,22))) {
+        BYTE* replacement=Image_FromFile(native,0,0);
+        fclose(native);
+        if (replacement && F(BYTE*,replacement,8) && F(WORD,replacement,24)==F(WORD,img,24)) {
+            CallVirt(img,0,1);
+            img=replacement;
+        } else if (replacement) CallVirt(replacement,0,1);
+    }
     F(int, f, 24) = F(WORD, img, 20) >> 4;
     F(int, f, 32) = -1;
     F(int, f, 20) = (F(WORD, img, 22) >> 4) - 1;
@@ -1572,43 +1769,42 @@ extern "C" BYTE* __cdecl Font_ReadGlyphAtlas(FILE* stream)
         }
     }
     F(DWORD, f, 0) |= 1;
-    if (g_fwDevice)
-    {
-        int depth = Dd_BitDepth();
-        DWORD desc[31];
-        memset(desc, 0, sizeof desc);
-        desc[0] = 124;
-        desc[1] = 7;
-        desc[2] = F(WORD, img, 22);
-        desc[3] = F(WORD, img, 20);
-        desc[26] = 2048;
-        BYTE* surf;
-        long hr = Fw_ComCall(g_fwD3d, 24, desc, &surf, 0);
-        if (hr)
-            Sys_Fatal(Dd_ErrorText(hr, (char*)s_6834b4), 0);
-        else
-        {
-            if (!surf)
-                Sys_Fatal(s_6834e8, 0);
-            DWORD key[2] = {0, 0};
-            Fw_ComCall(surf, 116, 8, key);
-            DWORD lock[31];
-            lock[0] = 124;
-            lock[1] = 8387054;
-            BYTE* dst;
-            if (!Fw_ComCall(surf, 100, (void*)0, lock, 1, 0) && (dst = (BYTE*)lock[9]) != 0)
-            {
-                memcpy(dst, F(BYTE*, img, 8), (unsigned)F(WORD, img, 22) * F(WORD, img, 20) * depth);
-                Fw_ComCall(surf, 128, 0);
-            }
-            else
-                Sys_Log((char*)s_6834d4, 0);
-            F(BYTE*, f, 36) = surf;
+    if (name && panel_text::EnhancedFontsEnabled()) {
+        for (int id=1;id<=7;++id) {
+            char filename[24];
+            sprintf(filename,"%s.fon",sheetNames[id]);
+            if (!_stricmp(name,filename)) { F(int,f,0)|=id<<16;break; }
         }
+    }
+    if (g_fwDevice) {
+        BYTE* surf = nullptr;
+        int density=2;
+        FILE* file=nullptr;
+        if (g_pApp && g_pApp->m_iniFile && GetPrivateProfileIntA("ENV","NativePlayfieldHeight",0,g_pApp->m_iniFile)>1200) {
+            file=lcd_text::OpenSizedAtlas(name,4,width,F(WORD,img,22));
+            if (file) density=4;
+        }
+        if (!file) file=lcd_text::OpenSizedAtlas(name,2,width,F(WORD,img,22));
+        if (!file) file=lcd_text::OpenAtlas(name,width,F(WORD,img,22));
+        if (file) {
+            BYTE* detail = Image_FromFile(file, 0, 0);
+            fclose(file);
+            if (detail && F(BYTE*, detail, 8) && F(WORD, detail, 20) == width * density &&
+                F(WORD, detail, 22) == density * F(WORD, img, 22) && F(WORD, detail, 24) == type)
+                surf = UploadFontAtlas(detail, true);
+            if (detail) CallVirt(detail, 0, 1);
+            if (surf) F(int, f, 0) |= density==4 ? lcd_text::QuadAtlas : lcd_text::DoubleAtlas;
+        }
+        F(BYTE*, f, 36) = surf ? surf : UploadFontAtlas(img, false);
     }
     if (img)
         CallVirt(img, 0, 1);
     return f;
+}
+
+extern "C" BYTE* __cdecl Font_ReadGlyphAtlas(FILE* stream)
+{
+    return ReadGlyphAtlas(stream, nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -2071,7 +2267,7 @@ extern "C" BYTE* __cdecl Font_LoadFile(const char* name)
             ;
     if (!n)
         return 0;
-    BYTE* r = !strcmp(name + n, s_6834ac) ? Font_ReadGlyphAtlas(f) : Font_ReadFile(f);
+    BYTE* r = !strcmp(name + n, s_6834ac) ? ReadGlyphAtlas(f, name) : Font_ReadFile(f);
     fclose(f);
     return r;
 }
@@ -4139,6 +4335,30 @@ static bool View_InstallDir(BYTE* self, const char* key, int at, char* buf)
     return true;
 }
 
+extern bool forceHighestVehicleLOD;
+bool experimentalNightLighting = false;
+bool xenonHeadlamps = false;
+bool combinedPlayerMainBeam = false;
+float playerDippedHalogenGain = 1.f;
+bool adaptiveTownAmbient;
+float stationLightScale = .65f;
+float nightAmbientScale = .72f;
+extern bool gradualFreightRivals;
+extern bool refineAmbientTraffic;
+extern bool useFreightRivalDrivetrain;
+extern bool useFreightManualGears;
+extern bool extendedSceneryDistance;
+extern bool smoothMineTerrain;
+extern bool fineMineContacts;
+extern bool roundMineToes;
+extern bool fixedMineRoute;
+extern bool preparedMineTiles, sharedMineCliff, roundMineRide;
+bool preparedRoadRegions;
+bool roundPriozerskDescent;
+extern bool refineMineSurface;
+extern bool softenMineFolds;
+extern bool forceHighestWorldLOD;
+
 extern "C" {
 
 // [FUN_5dc4d0..$L_5dd046] the main view's constructor (vtable 652310): reads [ENV] taskdump, debugtime and stereo,
@@ -4193,6 +4413,38 @@ BYTE* __fastcall MainView_Construct(BYTE* self, void*, int arg)
     Ini_ReadInt(&s_RENDER682e68, &s_skys682e70, 0, (int*)(F(BYTE*, self, 472) + 80), ini);
     Ini_ReadInt(&s_RENDER682e68, &s_showfacemode682e58, 0, &v, ini);
     g_showFaceMode721770 = v;
+    refineAmbientTraffic = GetPrivateProfileIntA("GAME", "RefineAmbientTraffic", 0, ini) != 0;
+    softenMineFolds = GetPrivateProfileIntA("GAME", "SoftenMineFolds", 0, ini) != 0;
+    refineMineSurface = GetPrivateProfileIntA("GAME", "RefineMineSurface", 0, ini) != 0;
+    extern bool triplanarRock, shaftRock;
+    shaftRock = GetPrivateProfileIntA("RENDER", "TriplanarShaftRock", 0, ini) != 0;
+    triplanarRock = GetPrivateProfileIntA("RENDER", "TriplanarRock", 0, ini) != 0;
+    fixedMineRoute = GetPrivateProfileIntA("GAME", "FixedMineRoute", 0, ini) != 0;
+    roundMineRide = GetPrivateProfileIntA("GAME", "RoundMineRide", 0, ini) != 0;
+    sharedMineCliff = GetPrivateProfileIntA("GAME", "SharedMineCliff", 0, ini) != 0;
+    preparedMineTiles = GetPrivateProfileIntA("GAME", "PreparedMineTiles", 0, ini) != 0;
+    preparedRoadRegions = GetPrivateProfileIntA("GAME", "PreparedRoadRegions", 0, ini) != 0;
+    roundPriozerskDescent = GetPrivateProfileIntA("GAME", "RoundPriozerskDescent", 0, ini) != 0;
+    roundMineToes = GetPrivateProfileIntA("GAME", "RoundMineToes", 0, ini) != 0;
+    fineMineContacts = GetPrivateProfileIntA("GAME", "FineMineContacts", 0, ini) != 0;
+    smoothMineTerrain = GetPrivateProfileIntA("GAME", "SmoothMineTerrain", 0, ini) != 0;
+    extendedSceneryDistance = GetPrivateProfileIntA("RENDER","ExtendedSceneryDistance",0,ini) != 0;
+    forceHighestWorldLOD = GetPrivateProfileIntA("RENDER", "ForceHighestWorldLOD", 0, ini) != 0;
+    forceHighestVehicleLOD = GetPrivateProfileIntA("RENDER", "ForceHighestVehicleLOD", 0, ini) != 0;
+    xenonHeadlamps = GetPrivateProfileIntA("RENDER", "HeadlampOptics", 0, ini) == 1;
+    combinedPlayerMainBeam = GetPrivateProfileIntA("RENDER", "CombinedPlayerMainBeam", 0, ini) != 0;
+    const int gain = GetPrivateProfileIntA("RENDER", "PlayerDippedHalogenBoost", 0, ini);
+    playerDippedHalogenGain = gain == 1 ? 1.35f : gain == 2 ? 1.65f : 1.f;
+    adaptiveTownAmbient = GetPrivateProfileIntA("RENDER", "AdaptiveTownAmbient", 0, ini) != 0;
+    const UINT station = GetPrivateProfileIntA("RENDER", "StationLightPercent", 65, ini);
+    stationLightScale = station <= 100 ? station / 100.f : .65f;
+    const UINT ambient = GetPrivateProfileIntA("RENDER", "NightAmbientPercent", 72, ini);
+    // Zero on the control keeps a small amount of night fill.
+    nightAmbientScale = ambient <= 100 ? (ambient < 12 ? .12f : ambient / 100.f) : .72f;
+    experimentalNightLighting = GetPrivateProfileIntA("RENDER", "ExperimentalNightLighting", 0, ini) != 0;
+    gradualFreightRivals = GetPrivateProfileIntA("GAME", "GradualFreightRivals", 0, ini) != 0;
+    useFreightManualGears = GetPrivateProfileIntA("GAME", "FreightRivalManualGears", 0, ini) != 0;
+    useFreightRivalDrivetrain = GetPrivateProfileIntA("GAME", "FreightRivalDrivetrain", 0, ini) != 0;
     View_RenderDouble(self, &s_ambient682e50, View_Bits(858993459u, 1070805811u), (double*)(F(BYTE*, self, 472) + 48));
     Ini_ReadInt(&s_RENDER682e68, &s_detail682e48, 100, (int*)(F(BYTE*, self, 472) + 112), ini);
     if (View_On(self, &s_intensity682e3c, &s_on672994, buf))
@@ -4661,6 +4913,7 @@ extern "C" {
 // [FUN_5dfa90] renders view s's room: waits for the flip, sets the room light (+484), takes the camera matrix,
 // places the sky node, sets the projection on a copy of the camera +472 (its switch from the room's camera
 // type 15), moves the frame +476 to the scaled sky height, draws the overlay +528; the time goes to 721744
+void SubmitMarketLighting(BYTE*, const float*);
 void __fastcall View_RenderRoom(BYTE* s)
 {
     BYTE m[48], cam[48], cam2[48];
@@ -4713,6 +4966,7 @@ void __fastcall View_RenderRoom(BYTE* s)
         Camera_Draw(F(BYTE*, s, 468), 0, F(BYTE*, s, 488), o, F(BYTE*, s, 472), 1, F(BYTE*, s, 464));
     if (BYTE* o = F(BYTE*, s, 528)) {
         Render_SetCamera(F(BYTE*, s, 464), 0, (BYTE*)g_q77_7025f0, (BYTE*)g_q77_7025f0);
+        SubmitMarketLighting(F(BYTE*, s, 464), (const float*)(s + 568));
         CallVirt(o, 56, F(int, g_q77_721750, 344) ? 1 : 5, cam2, cam, F(BYTE*, s, 464));
     }
     g_vr721744 = (float)(Tsc_Now() - t0);
@@ -4734,11 +4988,11 @@ extern "C" {
 // [FUN_5ea1b0] draws text with font f on surface s, the baseline at (x, y), within width w (a newline goes
 // back to x a line lower): glyphs blitted from the font's surface (+36) on a hardware surface (+116), else
 // expanded from its 1-bit rows (+28) in color (raw, or the palette's match on an 8-bit surface)
-void __cdecl Font_DrawText(BYTE* s, int x, int y, int w, BYTE* f, const BYTE* text, DWORD color, int raw)
+void __cdecl Font_DrawMessageAtScale(BYTE* s, int x, int y, int w, BYTE* f, const BYTE* text, DWORD color, int raw, float scale)
 {
     if (!f || !text)
         return;
-    int x0 = x, w0 = w;
+    int x0 = x, y0 = y, w0 = w;
     int rowBytes = (F(int, f, 24) - 1) / 8 + 1;
     int glyphBytes = rowBytes * F(int, f, 20);
     int bpp = Video_BitDepth();
@@ -4750,6 +5004,8 @@ void __cdecl Font_DrawText(BYTE* s, int x, int y, int w, BYTE* f, const BYTE* te
     }
     int rect[4];
     Window_GetRect(s, 0, (DWORD*)rect);
+    FontSheet* sheet=F(int,s,116) ? SelectSheet(F(int,f,0)>>16,
+        int(F(int,f,20)*scale+.5f),F(int,f,24),F(int,f,20),scale) : nullptr;
     for (; *text; text++) {
         int c = *text;
         int first = F(int, f, 4), last = F(int, f, 8);
@@ -4784,12 +5040,36 @@ void __cdecl Font_DrawText(BYTE* s, int x, int y, int w, BYTE* f, const BYTE* te
                         int d[4] = {dx, dy - h, right, dy};
                         if (dx >= right)
                             d[2] = dx + 1;
+                        if (scale != 1.f) {
+                            const int originX = dx - x + x0, originY = dy - y + y0;
+                            d[0] = originX + int((x - x0) * scale + .5f);
+                            // Round ink width independently of its position in the line.
+                            const bool digit=(c>='0' && c<='9') || (c>='0'+16 && c<='9'+16);
+                            d[2] = sheet && ((F(int,f,0)>>16)!=7 || digit) && scale>=1080.f/768.f ? d[0] + int((right-x)*scale+.5f)
+                                                            : originX + int((right - x0) * scale + .5f);
+                            d[1] = originY + int((y - y0) * scale + .5f) - int(h * scale + .5f);
+                            d[3] = originY + int((y - y0) * scale + .5f);
+                            if (d[2] <= d[0]) d[2] = d[0] + 1;
+                        }
                         DWORD fx[25] = {100};
                         fx[2] = 0xcc0020;
                         int sl = (c & 15) * F(int, f, 24), st = (c >> 4) * (h + 1) + 1;
                         int r[4] = {sl, st, sl + adv - 1, h + st};
                         if (sl >= r[2])
                             r[2] = sl + 1;
+                        if (sheet) {
+                            src=sheet->surface;
+                            r[0]=(c&15)*sheet->step;
+                            r[2]=r[0]+MulDiv(adv>1 ? adv-1 : 1,sheet->step,F(int,f,24));
+                            if (sheet->nativePixels)
+                                r[2]=r[0]+2*(d[2]-d[0]);
+                            if (r[2]<=r[0]) r[2]=r[0]+1;
+                            r[1]=(c>>4)*(2*sheet->height+2)+2;
+                            r[3]=r[1]+2*sheet->height;
+                        } else if (F(int, f, 0) & lcd_text::QuadAtlas)
+                            for (int& edge : r) edge *= 4;
+                        else if (F(int, f, 0) & lcd_text::DoubleAtlas)
+                            for (int& edge : r) edge *= 2;
                         if (int hr = Com(g_7208fc, 20, d, src, r, 0x1008000, fx))
                             Sys_Log(Dd_ErrorText(hr, (const char*)s_ft6835c0), 0);
                     } else {
@@ -4825,6 +5105,14 @@ void __cdecl Font_DrawText(BYTE* s, int x, int y, int w, BYTE* f, const BYTE* te
         x += adv;
         w += pre - adv;
     }
+}
+
+void __cdecl Font_DrawText(BYTE* s, int x, int y, int w, BYTE* f, const BYTE* text, DWORD color, int raw)
+{
+    const auto* layout=company_panel::drawing;
+    if (layout && layout->scaleControlText)
+        Font_DrawMessageAtScale(s,layout->x(x),layout->y(y),w,f,text,color,raw,layout->height/768.f);
+    else Font_DrawMessageAtScale(s,x,y,w,f,text,color,raw,1.f);
 }
 
 } // extern "C"

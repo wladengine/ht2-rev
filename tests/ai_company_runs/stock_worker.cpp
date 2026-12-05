@@ -54,9 +54,11 @@ static int onPlayerEvent(Byte* player, int kind, int value) {
 
 static void onPresent(int, int) {}
 
-static void observeFleet() {
+static void observeFleet(bool observeGrowth, bool reportHiring) {
     Byte* sentinel = *reinterpret_cast<Byte**>(0x68b990);
     int companies = 0, traders = 0;
+    int eligible = 0, carrying = 0, licences = 0, holders = 0;
+    int noVehicle = 0, employed = 0, owners = 0, occupied = 0;
     bool sawHuman = false;
     for (auto p = field<Byte*>(sentinel, 0); p != sentinel; p = field<Byte*>(p, 0)) {
         const int role = field<int>(p, 92);
@@ -76,16 +78,41 @@ static void observeFleet() {
             continue;
         ++traders;
         int employees = entries(p, 160, 16);
+        if (reportHiring) {
+            int count = entries(p, 144, 8);
+            licences += count;
+            holders += count > 0;
+            Byte* vehicle = field<Byte*>(p, 516);
+            int occupation = field<int>(p, 100);
+            if (!vehicle) ++noVehicle;
+            else if (field<Byte*>(p, 176) != sentinel) ++employed;
+            else if (employees) ++owners;
+            else if (occupation == 256 || occupation == 257) ++occupied;
+            else {
+                ++eligible;
+                Byte* trailer = field<Byte*>(p, 520);
+                Byte* hold = trailer && field<int>(trailer, 4) != -1 ? trailer : vehicle;
+                if (field<int>(hold, 4) != -1 && entries(hold, 28, 144)) ++carrying;
+            }
+        }
         if (employees)
             ++companies;
-        maxEmployees = (std::max)(maxEmployees, employees);
-        peakShare = (std::max)(peakShare, field<double>(p, 768));
+        if (observeGrowth) {
+            maxEmployees = (std::max)(maxEmployees, employees);
+            peakShare = (std::max)(peakShare, field<double>(p, 768));
+        }
     }
     if (!sawHuman || !traders)
         fail("missing-fleet");
-    if (companies && firstHire < 0)
-        firstHire = elapsed;
-    maxCompanies = (std::max)(maxCompanies, companies);
+    if (observeGrowth) {
+        if (companies && firstHire < 0) firstHire = elapsed;
+        maxCompanies = (std::max)(maxCompanies, companies);
+    }
+    if (reportHiring) {
+        fprintf(report, "recruitment %.6f traders=%d licences=%d holders=%d eligible=%d with_order=%d "
+                "no_vehicle=%d employees=%d employers=%d occupation_256_257=%d\n",
+                elapsed, traders, licences, holders, eligible, carrying, noVehicle, employed, owners, occupied);
+    }
 }
 
 static std::vector<double> readFrameSamples() {
@@ -171,10 +198,10 @@ extern "C" void __cdecl CompanyRun() {
         field<double>(view, 2968) = elapsed;
         tick();
         const bool finished = victory >= 0 || elapsed >= horizon;
-        if (elapsed >= nextObservation || finished) {
-            observeFleet();
-            nextObservation = elapsed + 1;
-        }
+        const bool reportHiring = !human || elapsed >= nextHour || finished;
+        const bool observeGrowth = elapsed >= nextObservation || finished;
+        if (observeGrowth || reportHiring) observeFleet(observeGrowth, reportHiring);
+        if (observeGrowth) nextObservation = elapsed + 1;
         if (elapsed >= nextHour || finished) {
             fprintf(report, "sample %.6f %.10f %d %d %u %.6f %.6f %d\n",
                     elapsed, peakShare, maxCompanies, maxEmployees, paidDeliveries,

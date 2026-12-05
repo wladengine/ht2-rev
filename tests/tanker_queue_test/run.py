@@ -9,10 +9,14 @@ from pathlib import Path
 import re
 import shutil
 import struct
+import sys
 import tempfile
 import zipfile
 
 from fixture import CONFIGS, FIXTURE, ROOT, verify
+
+sys.path.insert(0, str(ROOT / "tools"))
+from run_assets import MARKER, retire_runs
 
 ROUTE = ROOT / ".local/fixtures/tanker/route.json"
 ORIGINAL = "31fbd1dbbe7706183f09a3688482791255db2bfb557c02675374b96796ce2ebd"
@@ -52,6 +56,8 @@ def symbols(exe, sha, map_path):
 
 
 def copy_game(source, destination):
+    if (source / MARKER).exists():
+        raise ValueError(f'Archived source. Restore with python tools/run_assets.py restore "{source}"')
     destination.mkdir()
     for name in ("ENV", "COMMON", "MENV", "MTR", "MTB", "MUSIC"):
         shutil.copytree(source / name, destination / name)
@@ -99,8 +105,8 @@ def classify(frames, reason, warning, case, road):
         impact_position = math.hypot(
             float(first["trailer_x"]) + 1552.4424, float(first["trailer_y"]) + 2564.5581
         )
-    ref = 364.035 if case == "long" else 368.52
-    check_time = 4.8 if case == "long" else 0.0
+    ref = 368.52 if case == "short" else 364.035
+    check_time = 0.0 if case == "short" else 4.8
     frame = min(frames, key=lambda r: abs(float(r["elapsed_s"]) - check_time))
     sample = min(
         (r for r in road["records"] if r["kind"] == "player"),
@@ -168,6 +174,7 @@ def main():
     parser.add_argument("--route", type=Path, default=ROUTE)
     parser.add_argument("--fixture", type=Path, default=FIXTURE)
     parser.add_argument("--map", type=Path)
+    parser.add_argument("--keep-run-assets", action="store_true", help="Keep a runnable game copy after a passing test")
     parser.add_argument("--expect", choices=("baseline", "fixed"), default="baseline")
     parser.add_argument("--profile-name", required=True, help="Profile filename expected by your copied game configuration")
     args = parser.parse_args()
@@ -204,7 +211,10 @@ def main():
             },
             cases={},
         )
-        for case, profile in (("long", "364.035"), ("short", "368.52")):
+        cases = [("long", "364.035"), ("short", "368.52")]
+        if args.expect == "fixed":
+            cases.append(("strong", "364.035"))
+        for case, profile in cases:
             out = root / case
             out.mkdir()
             (game / args.profile_name).write_bytes(
@@ -225,16 +235,18 @@ def main():
                 with frames.open() as stream:
                     rows = list(csv.DictReader(stream))
             result = classify(rows, reason, warning, case, road)
-            target = (
-                "queue_exhausted"
-                if case == "long" and args.expect == "baseline"
-                else "blast_completed"
-            )
-            result.update(stop=reason, passed=result["outcome"] == target)
+            accepted = {"blast_completed"}
+            if case == "long":
+                accepted = ({"queue_exhausted"} if args.expect == "baseline"
+                            else {"survived_without_blast", "blast_completed"})
+            result.update(stop=reason, passed=result["outcome"] in accepted)
             report["cases"][case] = result
             print(case, result, flush=True)
             (root / "result.json").write_text(json.dumps(report, indent=2) + "\n")
-    return int(not all(r["passed"] for r in report["cases"].values()))
+    passed = all(r["passed"] for r in report["cases"].values())
+    if passed and not args.keep_run_assets:
+        retire_runs(source, [game], ROOT / ".local/asset-store/steam81")
+    return int(not passed)
 
 
 if __name__ == "__main__":

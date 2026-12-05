@@ -3,6 +3,8 @@
 // files, tree branches and tree shadows.
 
 #include "king.h"
+#include "panel_text.h"
+#include "company_panel.h"
 #include "x87.h"
 #include <oleauto.h>
 
@@ -1293,16 +1295,25 @@ void __fastcall NamedItem_Destroy(BYTE* self, void*)
 }
 
 // [FUN_5c1140] appends an item named name to the list and selects nothing new
-void __fastcall List_AddNamed(BYTE* self, void*, const char* name)
+static void* datedItemMethods[5];
+
+void List_AddWithDate(BYTE* self, const char* name, const char* date)
 {
     BYTE* it = (BYTE*)operator new(16);
-    if (it) {
-        F(int, it, 4) = 0;
-        F(int, it, 8) = 0;
-        F(void*, it, 0) = g_vtbl6518e4;
-        char* p = (char*)operator new(strlen(name) + 1);
-        F(char*, it, 12) = p;
-        strcpy(p, name);
+    F(int, it, 4) = 0;
+    F(int, it, 8) = 0;
+    F(void*, it, 0) = g_vtbl6518e4;
+    size_t keyBytes = strlen(name) + 1;
+    char* p = (char*)operator new(keyBytes + (date ? strlen(date) + 1 : 0));
+    F(char*, it, 12) = p;
+    memcpy(p, name, keyBytes);
+    if (date) {
+        // The node keeps its original ABI and destructor. Only its renderer
+        // needs to know that the name allocation also owns a second string.
+        if (!datedItemMethods[0])
+            memcpy(datedItemMethods, g_vtbl6518e4, sizeof datedItemMethods);
+        F(void*, it, 0) = datedItemMethods;
+        strcpy(p + keyBytes, date);
     }
     BYTE* c = F(BYTE*, self, 296);
     if (!c) {
@@ -1319,6 +1330,11 @@ void __fastcall List_AddNamed(BYTE* self, void*, const char* name)
     if (F(int, self, 328) > List_VisibleRows(self))
         F(short, F(BYTE*, self, 340), 296)++;
     List_Select(self, 0, 0);
+}
+
+void __fastcall List_AddNamed(BYTE* self, void*, const char* name)
+{
+    List_AddWithDate(self, name, nullptr);
 }
 
 // [FUN_5c53e0]
@@ -2616,11 +2632,28 @@ extern "C" int __fastcall Edit_Key(BYTE* s, void*, int key, int type)
 
 // ---------------------------------------------------------------------------
 // Drawing a list.
+extern "C" int __fastcall Font_TextWidth(BYTE*, void*, const char*);
 
 extern "C" void __cdecl Font_DrawText(BYTE* s, int x, int y, int w, BYTE* f, const BYTE* text, DWORD color, int raw);
 extern "C" int __fastcall Ctl_DrawAll(BYTE* self, void*, int a, int x, int y, int focus);
 extern "C" void __cdecl Ctl_DrawFrame(BYTE* dst, const int* r, DWORD flags, int color, int a5, int light, int dark,
                                       int dx, int dy, int fill, BYTE* bmp, int pattern);    // controls.cpp
+// Only the driver-name control in the open F4 panel opts into large rows.
+static BYTE* companyNames;
+static bool centerCompanyNames;
+
+int panel_text::DrawCompanyControls(BYTE* owner, BYTE* nameList, BYTE* surface, bool center)
+{
+    BYTE* previous = companyNames;
+    bool previousCenter=centerCompanyNames;
+    centerCompanyNames=center;
+    companyNames = nameList;
+    int result = List_DrawAt(owner, 0, (int)surface);
+    companyNames = previous;
+    centerCompanyNames=previousCenter;
+    return result;
+}
+
 // [$L_5c0920] draws list s at x, y on dst: the controls, the frame (+312..+324 in the style of +104), the rows
 // from the first shown (+336) while they fit (+308), the chosen one (+300) in its font (+20) and colour (+108);
 // the scroll bar (+340) is hidden (+40 = 1) when all rows fit
@@ -2639,7 +2672,53 @@ extern "C" int __fastcall List_Draw(BYTE* s, void*, BYTE* dst, int x, int y, int
     int dy = line;
     for (BYTE* e = F(BYTE*, s, 336); e && dy < F(int, s, 308); e = F(BYTE*, e, 8)) {
         bool sel = e == F(BYTE*, s, 300);
-        Font_DrawText(dst, r[0] + 2, top + dy, F(int, s, 320) - F(int, s, 312) - 2, sel ? F(BYTE*, s, 20) : F(BYTE*, s, 16), (const BYTE*)(F(const char*, e, 12)), sel ? F(int, s, 108) : F(int, s, 72), 0);
+        const char* name = F(const char*, e, 12);
+        int width = F(int, s, 320) - F(int, s, 312) - 2;
+        char caption[64];
+        if (F(void*, e, 0) == datedItemMethods) {
+            BYTE* font = sel ? F(BYTE*, s, 20) : F(BYTE*, s, 16);
+            int color = sel ? F(int, s, 108) : F(int, s, 72);
+            const char* date = name + strlen(name) + 1;
+            int dateWidth = font ? Font_TextWidth(font, 0, date) + 2 : 0;
+            const auto* layout=company_panel::drawing;
+            const bool scaled=layout && layout->scaleControlText;
+            auto slotText=[&](int left,int limit,const char* text) {
+                const DWORD ink=sel ? panel_text::moneyColor : 0xf3f4ec;
+                if (!scaled || !panel_text::DrawRowLabel(dst,layout->x(left),layout->y(top+dy-line),
+                        layout->size(limit),layout->size(line),text,ink,layout->size(13)))
+                    Font_DrawText(dst,left,top+dy,limit,font,(const BYTE*)text,color,0);
+            };
+            slotText(r[0]+2+width-dateWidth,dateWidth,date);
+            width -= dateWidth + 6;
+            if (font && Font_TextWidth(font, 0, name) >= width) {
+                size_t count = strlen(name);
+                if (count > sizeof(caption)-4) count = sizeof(caption)-4;
+                memcpy(caption, name, count);
+                do {
+                    strcpy(caption + count, "...");
+                    if (!count || Font_TextWidth(font, 0, caption) < width) break;
+                    --count;
+                } while (true);
+                name = caption;
+            }
+            slotText(r[0]+2,width,name);
+            dy += line + F(int,s,344);
+            continue;
+        }
+        // The F4 artwork leaves 63 pixels for ink before the advance bar.
+        // Its legacy list text rectangle has a narrower inset.
+        bool drawn=false;
+        if (s == companyNames) {
+            DWORD color=sel ? 0xff0000 : 0xffffff;
+            drawn=centerCompanyNames
+                ? panel_text::DrawCell(dst,18,top+dy-18,68,19,name,color)
+                : panel_text::DrawCompanyValue(dst,r[0]+2,top+dy,63,name,color);
+        }
+        BYTE* rowFont=sel ? F(BYTE*,s,20) : F(BYTE*,s,16);
+        int rowColor=sel ? F(int,s,108) : F(int,s,72);
+        if (!drawn && !panel_text::DrawMenuText(dst,r[0]+2,top+dy,width,rowFont,name,
+                                                (BYTE)rowColor,line+F(int,s,344)))
+            Font_DrawText(dst,r[0]+2,top+dy,width,rowFont,(const BYTE*)name,rowColor,0);
         dy += F(int, F(BYTE*, s, 16), 20) + F(int, s, 344);
     }
     F(int, F(BYTE*, s, 340), 40) = F(int, s, 328) > List_VisibleRows(s) ? 0 : 1;
@@ -2717,6 +2796,19 @@ extern "C" void __cdecl Particles_InitRandom(void)
         ((DWORD*)g_q166_70ed88)[i + 1] = ((rand() % 2) ? 14160u : 0u) + 4294953070u;
     }
     g_q166_70f3d0 = 1;
+}
+
+// A culled wheel fountain shares the particle tables and CRT random stream
+// with visible effects. Its narrow fountain draws speed and angle, then its
+// Stream_Construct draws one starting displacement per stream.
+extern "C" void __cdecl Particles_SkipWheelFountain(int streams)
+{
+    Particles_InitRandom();
+    for (int i = 0; i < streams; ++i) {
+        rand();
+        rand();
+        rand();
+    }
 }
 
 extern "C" void FUN_5ab710(); KING_ALIAS("_FUN_5ab710", "@Vec3_AddAssign@16")

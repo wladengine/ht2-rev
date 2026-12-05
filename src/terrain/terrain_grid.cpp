@@ -1,8 +1,16 @@
+#include "mine_tiles.h"
+#include <d3d9.h>
+#include <d3dcompiler.h>
+extern "C" { bool triplanarRock=false; }
+#include <map>
+#include <array>
+#include <vector>
 // terrain_grid.cpp - small functions of tgreed.cpp of the terrain library:
 // the terrain mesh's coordinate nodes, height samples of the 3x3 tiles,
 // and accessors.
 
 #include "king.h"
+#include <math.h>
 
 #define F(type, p, off) (*(type*)((BYTE*)(p) + (off)))
 
@@ -378,11 +386,525 @@ static int Tgr_Dev(void* d, unsigned off, A... args)
     return ((int(__stdcall*)(void*, A...))fn)(d, args...);
 }
 
+// Refine the submitted surface locally when the finer collision lattice is active.
+bool refineMineSurface = false;
+extern bool fineMineContacts;
+extern bool roundMineToes, smoothMineTerrain, softenMineFolds;
+bool preparedMineTiles=false;
+bool sharedMineCliff=false;
+extern unsigned mineTileGeneration;
+extern "C" double __fastcall Grid_HeightAt(BYTE *, void *, const float *);
+
+namespace {
+struct MineVertex {
+    float v[10];
+}; // XYZ, normal, two UV pairs
+// D2GI exposes its borrowed D3D9 device. Leave transforms, lighting,
+// depth and fog to the existing pipeline; replace only rock sampling.
+struct RockPass {
+    IDirect3DDevice9* device=nullptr;
+    IDirect3DPixelShader9* previous=nullptr;
+    IDirect3DVertexBuffer9* stream=nullptr;
+    IDirect3DVertexDeclaration9* declaration=nullptr;
+    UINT offset=0,stride=0;
+    DWORD oldFVF=0;
+    IDirect3DBaseTexture9* oldTexture=nullptr;
+    DWORD minFilter=0,magFilter=0;
+    // A world-fixed normal field prevents projection changes at mesh LOD
+    // boundaries. This is read-only sampling, independent of lighting normals.
+    static IDirect3DTexture9* slope(IDirect3DDevice9* d,BYTE* grid){
+        static IDirect3DTexture9* map=nullptr;
+        static IDirect3DDevice9* owner=nullptr;
+        static BYTE* source=nullptr;
+        static unsigned generation;
+        if(owner==d && source==grid && generation==mineTileGeneration)return map;
+        if(map)map->Release();
+        owner=d;source=grid;generation=mineTileGeneration;map=nullptr;
+        constexpr int N=1024;
+        if(FAILED(d->CreateTexture(N,N,1,0,D3DFMT_A8R8G8B8,D3DPOOL_MANAGED,&map,nullptr)))return nullptr;
+        D3DLOCKED_RECT lock;
+        if(FAILED(map->LockRect(0,&lock,nullptr,0))){map->Release();map=nullptr;return nullptr;}
+        const float step=3000.f/N;
+        std::vector<float> h(N*N);
+        for(int y=0;y<N;++y)for(int x=0;x<N;++x){
+            float p[]={2050+(x+.5f)*step,-6000+(y+.5f)*step,0};
+            h[x+y*N]=float(Grid_HeightAt(grid,nullptr,p));
+        }
+        for(int y=0;y<N;++y)for(int x=0;x<N;++x){
+            float dx=h[min(x+1,N-1)+y*N]-h[max(x-1,0)+y*N];
+            float dy=h[x+min(y+1,N-1)*N]-h[x+max(y-1,0)*N];
+            float scale=127.f/sqrtf(dx*dx+dy*dy+4*step*step);
+            ((DWORD*)((BYTE*)lock.pBits+y*lock.Pitch))[x]=D3DCOLOR_XRGB(
+                int(128+dx*scale),int(128+dy*scale),int(128+2*step*scale));
+        }
+        map->UnlockRect(0);
+        return map;
+    }
+    void restore(){
+        if(!device)return;
+        device->SetTexture(1,oldTexture);
+        device->SetSamplerState(1,D3DSAMP_MINFILTER,minFilter);
+        device->SetSamplerState(1,D3DSAMP_MAGFILTER,magFilter);
+        device->SetPixelShader(previous);
+        if(oldFVF)device->SetFVF(oldFVF);
+        else device->SetVertexDeclaration(declaration);
+        device->SetStreamSource(0,stream,offset,stride);
+        device=nullptr;
+    }
+    struct Vertex { float p[6], uvz[3], normal[3]; };
+    template<bool shaft=false> static IDirect3DPixelShader9* shader(IDirect3DDevice9* d) {
+        static IDirect3DDevice9* owner=nullptr;
+        static IDirect3DPixelShader9* ps=nullptr;
+        if(owner==d)return ps;
+        if(ps)ps->Release();
+        ps=nullptr;owner=d;
+        static auto lib=LoadLibraryExW(L"d3dcompiler_47.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+        static auto compile=lib?(decltype(&D3DCompile))GetProcAddress(lib,"D3DCompile"):nullptr;
+        if(!compile)return nullptr;
+        static const char source[]=R"(
+sampler2D rock : register(s0);
+sampler2D slopeMap : register(s1);
+float4 main(float4 light:COLOR0,float3 p:TEXCOORD0,float3 n:TEXCOORD1):COLOR {
+    float3 gradient=tex2D(slopeMap,clamp(n.xy,0.00049,0.99951)).rgb-128.0/255.0;
+    float3 w=max(abs(normalize(gradient))-0.24,0);
+    w*=w; w*=w;
+    w/=max(0.0001,w.x+w.y+w.z);
+    float4 top=tex2D(rock,p.xy);
+    float4 a=tex2D(rock,p.yz);
+    float4 b=tex2D(rock,p.xz);
+    return (top*w.z+a*w.x+b*w.y)*light;
+})";
+        static const char wall[]=R"(sampler2D rock:register(s0);
+// Integrate four subpixel samples in the projected pixel footprint.
+// A small floor in texels softens bilinear slope changes at magnification.
+// The original UV and the lighting term are deliberately left untouched.
+float4 filteredRock(float2 uv, float2 radius){
+    return .25*(tex2D(rock,uv+radius)+tex2D(rock,uv-radius)
+               +tex2D(rock,uv+float2(radius.x,-radius.y))
+               +tex2D(rock,uv+float2(-radius.x,radius.y)));
+}
+float4 face(float2 q){
+    q.x+=.16*sin(q.y*1.9);
+    float2 t=1-smoothstep(0,.12,abs(frac(q+.5)-.5));
+    float2 radius=clamp(.25*fwidth(q),.18/128.,.5/128.);
+    return lerp(lerp(filteredRock(q,radius),filteredRock(q+float2(.5,0),radius),t.x),
+                lerp(filteredRock(q+float2(0,.5),radius),filteredRock(q+.5,radius),t.x),t.y);
+}
+float4 main(float4 light:COLOR0,float2 uv:TEXCOORD0,float3 p:TEXCOORD1,float3 n:TEXCOORD2):COLOR{
+    float3 a=abs(n)/max(length(n),.0001);
+    float steep=(1-smoothstep(.35,.75,a.z))*smoothstep(.05,.25,length(n));
+    // Fade outside the Shakhty approach; shared material names also
+    // occur on unrelated mountains.
+    float2 region=abs(p.xy-float2(400,-2000));
+    steep*=1-smoothstep(500,600,max(region.x,region.y));
+    float2 w=a.xy*a.xy;w*=w;
+    float4 side=lerp(face(p.zx/24),face(p.zy/24),w.x/max(.0001,w.x+w.y));
+    return light*lerp(tex2D(rock,uv),side,steep);
+})";
+        ID3DBlob* code=nullptr;
+        if(SUCCEEDED(compile(shaft?wall:source,shaft?sizeof(wall)-1:sizeof(source)-1,nullptr,nullptr,nullptr,"main",shaft?"ps_3_0":"ps_2_0",0,0,&code,nullptr))){
+            d->CreatePixelShader((DWORD*)code->GetBufferPointer(),&ps);
+            code->Release();
+        }
+        return ps;
+    }
+    static bool enabled(BYTE* grid){
+        return triplanarRock && F(float,grid,40136)==2050 && F(float,grid,40148)==-6000 &&
+               F(float,grid,40140)==5050 && F(float,grid,40144)==-3000;
+    }
+    static IDirect3DDevice9* rockDevice(BYTE* grid){
+        return enabled(grid)?borrowDevice():nullptr;
+    }
+    static IDirect3DDevice9* borrowDevice(){
+        using Borrow=IDirect3DDevice9*(__cdecl*)();
+        auto wrapper=GetModuleHandleW(L"ddraw.dll");
+        auto borrow=wrapper?(Borrow)GetProcAddress(wrapper,"RoadDevice"):nullptr;
+        return borrow?borrow():nullptr;
+    }
+    // Tile generation and contact heights are final after Terrain_ReadTiles.
+    // Keep the draw-time cache lookup for late device creation/replacement.
+    static bool prepare(BYTE* grid){
+        auto d=rockDevice(grid);
+        if(!d)return false;
+        if(shader(d)){
+            if(auto map=slope(d,grid))map->PreLoad();
+        }
+        return true;
+    }
+    RockPass(BYTE* grid,BYTE* material) {
+        if(!triplanarRock || !material || strcmp((char*)material,"ter100"))return;
+        auto d=rockDevice(grid);
+        if(!d)return;
+        auto map=slope(d,grid);
+        if(!map || FAILED(d->GetTexture(1,&oldTexture)) ||
+           FAILED(d->GetSamplerState(1,D3DSAMP_MINFILTER,&minFilter)) ||
+           FAILED(d->GetSamplerState(1,D3DSAMP_MAGFILTER,&magFilter)))return;
+        auto ps=shader(d);
+        if(!ps || FAILED(d->GetPixelShader(&previous)))return;
+        if(FAILED(d->GetFVF(&oldFVF)) ||
+           (!oldFVF && FAILED(d->GetVertexDeclaration(&declaration))) ||
+           FAILED(d->GetStreamSource(0,&stream,&offset,&stride)))return;
+        if(SUCCEEDED(d->SetPixelShader(ps))){
+            device=d;
+            if(FAILED(d->SetTexture(1,map)) ||
+               FAILED(d->SetSamplerState(1,D3DSAMP_MINFILTER,D3DTEXF_LINEAR)) ||
+               FAILED(d->SetSamplerState(1,D3DSAMP_MAGFILTER,D3DTEXF_LINEAR))){restore();return;}
+            if(FAILED(d->SetFVF(530|D3DFVF_TEXCOORDSIZE3(0)|D3DFVF_TEXCOORDSIZE3(1))))restore();
+        }
+    }
+    ~RockPass(){
+        restore();
+        if(oldTexture)oldTexture->Release();
+        if(stream)stream->Release();
+        if(declaration)declaration->Release();
+        if(previous)previous->Release();
+    }
+    int draw(void* dev,const MineVertex* src,int count,const WORD* ids=nullptr,int n=0){
+        if(!device)return ids?Tgr_Dev(dev,104,4,530,src,count,ids,n,0):Tgr_Dev(dev,100,4,530,src,count,0);
+        static std::vector<Vertex> batch;
+        int size=ids?n:count;
+        batch.resize(size);
+        for(int i=0;i<size;++i){
+            const float* v=src[ids?ids[i]:i].v;
+            auto& t=batch[i];
+            memcpy(t.p,v,24);
+            t.uvz[0]=v[6];t.uvz[1]=v[7];t.uvz[2]=(v[2]-450.f)/31.25f;
+            t.normal[0]=(v[0]-2050)/3000;t.normal[1]=(v[1]+6000)/3000;t.normal[2]=0;
+        }
+        HRESULT hr=device->DrawPrimitiveUP(D3DPT_TRIANGLELIST,size/3,batch.data(),sizeof(Vertex));
+        if(FAILED(hr)){
+            restore();
+            return draw(dev,src,count,ids,n);
+        }
+        return hr;
+    }
+};
+extern "C" { bool shaftRock=false; }
+// Strided D3D7 streams passed as pointer/stride pairs. Preserve the
+// original lighting normal, vertex colour and UV in the D3D9 draw.
+extern "C" bool DrawShaftRock(int prim,DWORD format,const void* layout,DWORD count,
+                              const WORD* indices,DWORD elements){
+    if(prim!=4 || (format!=0x112 && format!=0x152))return false;
+    struct Channel {const BYTE* data; DWORD step;};
+    const auto* s=static_cast<const Channel*>(layout);
+    if(!count || !s[0].data || !s[1].data || !s[4].data)return false;
+    bool nearExit=false;
+    for(DWORD i=0;i<count && !nearExit;++i){
+        const float* p=(const float*)(s[0].data+i*s[0].step);
+        nearExit=fabs(p[0]-400)<700 && fabs(p[1]+2000)<700;
+    }
+    if(!nearExit)return false;
+    auto d=RockPass::borrowDevice();
+    auto ps=d?RockPass::shader<true>(d):nullptr;
+    if(!ps)return false;
+    struct V {float xyz[3],normal[3];DWORD color;float uv[2],pos[3],axis[3];};
+    static std::vector<V> v;
+    DWORD size=indices?elements:count;
+    v.resize(size);
+    for(DWORD j=0;j<size;++j){
+        DWORD i=indices?indices[j]:j;
+        if(i>=count)return false;
+        auto get=[&](int k){return s[k].data+i*s[k].step;};
+        auto& t=v[j];
+        memcpy(t.xyz,get(0),12);memcpy(t.normal,get(1),12);
+        memcpy(t.pos,t.xyz,12);memcpy(t.axis,t.normal,12);
+        memcpy(t.uv,get(4),8);
+        t.color=(format&64)&&s[2].data?*(const DWORD*)get(2):0xffffffff;
+    }
+    RockPass state(nullptr,nullptr);
+    if(FAILED(d->GetPixelShader(&state.previous)) || FAILED(d->GetFVF(&state.oldFVF)) ||
+       (!state.oldFVF && FAILED(d->GetVertexDeclaration(&state.declaration))) ||
+       FAILED(d->GetStreamSource(0,&state.stream,&state.offset,&state.stride)))return false;
+    if(FAILED(d->SetPixelShader(ps)))return false;
+    DWORD fvf=0x352|D3DFVF_TEXCOORDSIZE3(1)|D3DFVF_TEXCOORDSIZE3(2);
+    bool ok=SUCCEEDED(d->SetFVF(fvf)) &&
+        SUCCEEDED(d->DrawPrimitiveUP(D3DPT_TRIANGLELIST,size/3,v.data(),sizeof(V)));
+    d->SetPixelShader(state.previous);
+    if(state.oldFVF)d->SetFVF(state.oldFVF);
+    else d->SetVertexDeclaration(state.declaration);
+    d->SetStreamSource(0,state.stream,state.offset,state.stride);
+    return ok;
+}
+struct LocalSurface {
+    RockPass* rock;
+    // Chebyshev distances in metres give the truck a square of full detail.
+    static constexpr float innerRadius = 16.f;
+    static constexpr float outerRadius = 28.f;
+    static constexpr int batchCapacity = 768;
+    BYTE *grid;
+    void *device;
+    float x, y, step, exterior;
+    MineVertex batch[batchCapacity];
+    int count;
+
+    static MineVertex midpoint(const MineVertex &a, const MineVertex &b) {
+        MineVertex out;
+        for (int i = 0; i < 10; ++i)
+            out.v[i] = (a.v[i] + b.v[i]) * 0.5f;
+        return out;
+    }
+    void flush() {
+        if (count) {
+            const int hr = rock->draw(device,batch,count);
+            if (hr < 0)
+                Dd_ErrorText(hr, 0);
+            count = 0;
+        }
+    }
+    void vertex(MineVertex p) {
+        const float distance = max(fabsf(x - p.v[0]), fabsf(y - p.v[1]));
+        if (distance < outerRadius && p.v[0] > F(float, grid, 40136) && p.v[0] < F(float, grid, 40140) &&
+            p.v[1] > F(float, grid, 40148) && p.v[1] < F(float, grid, 40144)) {
+            const float weight = min(1.f, (outerRadius - distance) / (outerRadius - innerRadius));
+            p.v[2] += exterior * weight * (float)(Grid_HeightAt(grid, 0, p.v) - p.v[2]);
+        }
+        emit(p);
+    }
+    void emit(const MineVertex& p) {
+        batch[count++] = p;
+        if (count == batchCapacity)
+            flush();
+    }
+    bool outside(const MineVertex &a, const MineVertex &b, const MineVertex &c) const {
+        if(mine_tiles::route.active &&
+           max(a.v[0],max(b.v[0],c.v[0]))>x+(-224) && min(a.v[0],min(b.v[0],c.v[0]))<x+224 &&
+           max(a.v[1],max(b.v[1],c.v[1]))>y+(-224) && min(a.v[1],min(b.v[1],c.v[1]))<y+224 &&
+           mine_tiles::route.overlaps(
+           min(a.v[0],min(b.v[0],c.v[0])),max(a.v[0],max(b.v[0],c.v[0])),
+           min(a.v[1],min(b.v[1],c.v[1])),max(a.v[1],max(b.v[1],c.v[1]))))
+            return false;
+        using D=mine_tiles::Dune;
+        if(mine_tiles::dune.active &&
+           max(a.v[0],max(b.v[0],c.v[0]))>2050+D::west*step && min(a.v[0],min(b.v[0],c.v[0]))<2050+D::east*step &&
+           max(a.v[1],max(b.v[1],c.v[1]))>-6000+D::south*step && min(a.v[1],min(b.v[1],c.v[1]))<-6000+D::north*step)
+            return false;
+        using S=mine_tiles::Shore;
+        if(mine_tiles::shore.active &&
+           max(a.v[0],max(b.v[0],c.v[0]))>S::west && min(a.v[0],min(b.v[0],c.v[0]))<S::east &&
+           max(a.v[1],max(b.v[1],c.v[1]))>S::south && min(a.v[1],min(b.v[1],c.v[1]))<S::north)
+            return false;
+        if(mine_tiles::cliff.active &&
+           max(a.v[0],max(b.v[0],c.v[0]))>3550 && min(a.v[0],min(b.v[0],c.v[0]))<3800 &&
+           max(a.v[1],max(b.v[1],c.v[1]))>-4125 && min(a.v[1],min(b.v[1],c.v[1]))<-4000)
+            return false;
+        for (int k = 0; k < 2; ++k) {
+            const float centre = k ? y : x;
+            if (min(a.v[k], min(b.v[k], c.v[k])) >= centre + outerRadius || max(a.v[k], max(b.v[k], c.v[k])) <= centre - outerRadius)
+                return true;
+        }
+        return false;
+    }
+#include "mine_subdivision.inc"
+    bool refined(const MineVertex& a,const MineVertex& b,const MineVertex& c){
+        if(!roundMineToes)return false;
+        for(const MineVertex* p:{&a,&b,&c})
+            if(max(fabsf(x-p->v[0]),fabsf(y-p->v[1]))>=innerRadius ||
+               p->v[0]<=F(float,grid,40136)||p->v[0]>=F(float,grid,40140)||
+               p->v[1]<=F(float,grid,40148)||p->v[1]>=F(float,grid,40144))return false;
+        static std::map<std::array<unsigned,30>,Patch> cache;
+        static unsigned generation;
+        static size_t points;
+        static BYTE* owner;
+        if(owner!=grid||generation!=mineTileGeneration||points>180000||cache.size()>8192){
+            cache.clear();points=0;generation=mineTileGeneration;owner=grid;
+        }
+        std::array<unsigned,30> key;
+        memcpy(key.data(),&a,40);memcpy(key.data()+10,&b,40);memcpy(key.data()+20,&c,40);
+        Patch& patch=cache[key];
+        if(patch.empty()){
+            auto init=[&](const MineVertex& m){
+                float h=float(Grid_HeightAt(grid,0,m.v));
+                return Point{m,h,h};
+            };
+            split(patch,init(a),init(b),init(c),0);
+            points+=patch.capacity();
+        }
+        for(const Point& p:patch){
+            MineVertex m=p.source;
+            float dist=max(fabsf(x-m.v[0]),fabsf(y-m.v[1]));
+            // Fade to the original triangle before its neighbours leave
+            // the inner square (base edges are at most one grid step).
+            float w=max(0.f,min(1.f,(12.f-dist)*.25f));
+            m.v[2]=p.plane+exterior*w*w*(3-2*w)*(p.height-p.plane);
+            emit(m);
+        }
+        return true;
+    }
+    bool baked(const MineVertex&a,const MineVertex&b,const MineVertex&c){
+        if(!preparedMineTiles||!roundMineToes||smoothMineTerrain||softenMineFolds||
+           !g_pWnd6cec6c||g_pWnd6cec6c->m_1316||step!=3.90625f)return false;
+        static mine_tiles::Store store;
+        static unsigned generation;
+        static BYTE *owner;
+        using Key=std::array<unsigned,30>;
+        static std::map<Key,Patch> patches;
+        static size_t used;
+        if(owner!=grid||generation!=mineTileGeneration){
+            owner=grid;generation=mineTileGeneration;
+            patches.clear();used=0;store.reset();
+        }
+        if(!store.ready && !mine_tiles::cliff.active && !mine_tiles::route.active)return false;
+        if(used>(mine_tiles::route.active?1500000u:240000u)||patches.size()>(mine_tiles::route.active?32768u:4096u)){patches.clear();used=0;}
+        Key key;
+        memcpy(key.data(),&a,40);memcpy(key.data()+10,&b,40);memcpy(key.data()+20,&c,40);
+        auto& patch=patches[key];
+        if(patch.empty()){
+            double bx=b.v[0]-a.v[0],by=b.v[1]-a.v[1],cx=c.v[0]-a.v[0],cy=c.v[1]-a.v[1];
+            double det=bx*cy-by*cx;
+            if(!det)return false;
+            int lo[2],hi[2];
+            double origin[]={F(float,grid,40136),F(float,grid,40148)};
+            for(int k=0;k<2;++k){
+                lo[k]=int(floor((min(a.v[k],min(b.v[k],c.v[k]))-origin[k])/step));
+                hi[k]=int(ceil((max(a.v[k],max(b.v[k],c.v[k]))-origin[k])/step));
+                if(lo[k]<0||hi[k]>768)return false;
+            }
+            for(int i=lo[0];i<hi[0];++i)for(int j=lo[1];j<hi[1];++j){
+                using D=mine_tiles::Dune;
+                bool rounded=mine_tiles::dune.contains(i,j);
+                auto tile=rounded?&mine_tiles::dune.mesh:mine_tiles::cliff.tile(i/32,j/32);
+                if(!tile)tile=mine_tiles::shore.tile(i/32,j/32);
+                if(!tile && mine_tiles::route.active && mine_tiles::route.resident[i/32][j/32])
+                    tile=mine_tiles::route.pinned.get(i/32,j/32);
+                if(!tile && store.ready)tile=store.get(i/32,j/32);
+                if(!tile){patch.clear();return false;}
+                int cell=rounded?D::cell(i,j):i%32*32+j%32;
+                for(unsigned id=tile->start[cell];id<tile->start[cell+1];id+=3){
+                    mine_tiles::Corner poly[10];
+                    for(int k=0;k<3;++k){
+                        auto q=tile->xyz[tile->index[id+k]];
+                        double dx=origin[0]+(rounded?D::west*step:125*(i/32))+q[0]-a.v[0];
+                        double dy=origin[1]+(rounded?D::south*step:125*(j/32))+q[1]-a.v[1];
+                        poly[k]={(dx*cy-dy*cx)/det,(dy*bx-dx*by)/det,q[2]};
+                    }
+                    int n=3;
+                    for(int k=0;k<3&&n>=3;++k)n=mine_tiles::clip(poly,n,k);
+                    for(int k=1;k+1<n;++k){
+                        auto p=poly[0],q=poly[k],r=poly[k+1];
+                        double area=(q.u-p.u)*(r.v-p.v)-(q.v-p.v)*(r.u-p.u);
+                        if(fabs(area)<1e-14)continue;
+                        if(area<0)std::swap(q,r);
+                        for(auto v:{p,q,r}){
+                            MineVertex src;
+                            for(int m=0;m<10;++m)
+                                src.v[m]=float((1-v.u-v.v)*a.v[m]+v.u*b.v[m]+v.v*c.v[m]);
+                            // Baked patches use plane for the static minimum detail weight.
+                            float fixed=mine_tiles::route.active?mine_tiles::route.weight(src.v[0],src.v[1]):0;
+                            patch.push_back({src,fixed,float(v.z)});
+                        }
+                    }
+                }
+            }
+            used+=patch.capacity();
+        }
+        if(patch.empty())return false;
+        for(auto& pt:patch){
+            MineVertex m=pt.source;
+
+            float dist=max(fabsf(m.v[0]-x),fabsf(m.v[1]-y));
+            float routeWeight=pt.plane*max(0.f,min(1.f,(224.f-dist)/64.f));
+            if(routeWeight>=1){m.v[2]=exterior==1 ? pt.height : m.v[2]+exterior*(pt.height-m.v[2]);emit(m);continue;}
+            float w=max(0.f,min(1.f,(outerRadius-dist)/(outerRadius-innerRadius)));
+            if(mine_tiles::cliff.active){
+                float fixed=mine_tiles::Cliff::weight((m.v[0]-2050.)/3.90625,(m.v[1]+6000.)/3.90625);
+                if(fixed>w)w=fixed;
+            }
+            if(mine_tiles::shore.active){
+                float fixed=mine_tiles::Shore::weight(m.v[0],m.v[1]);
+                if(fixed>w)w=fixed;
+            }
+            if(mine_tiles::dune.active){
+                float fixed=float(mine_tiles::Dune::weight((m.v[0]-2050.)/step,(m.v[1]+6000.)/step));
+                if(fixed>w)w=fixed;
+            }
+            m.v[2]+=exterior*max(w,routeWeight)*(pt.height-m.v[2]);
+            emit(m);
+        }
+        return true;
+    }
+    void triangle(const MineVertex &a, const MineVertex &b, const MineVertex &c) {
+        if (!outside(a, b, c)) {
+            const float ab = length2(a, b), bc = length2(b, c), ca = length2(c, a);
+            const MineVertex *u = &a, *v = &b, *w = &c;
+            if (bc > ab && bc >= ca) {
+                u = &b;
+                v = &c;
+                w = &a;
+            } else if (ca > ab && ca > bc) {
+                u = &c;
+                v = &a;
+                w = &b;
+            }
+            if(preparedMineTiles && length2(*u,*v)<=1024 && baked(a,b,c))return;
+            // Binary-triangle grid. Bisect the fine cell diagonal once more:
+            // both possible physics diagonals then pass along triangle edges.
+            if (length2(*u, *v) > step * step * 1.01f) {
+                const MineVertex m = midpoint(*u, *v);
+                triangle(*u, m, *w);
+                triangle(m, *v, *w);
+                return;
+            }
+        }
+        if(refined(a,b,c))return;
+        vertex(a);
+        vertex(b);
+        vertex(c);
+    }
+};
+} // namespace
+
 // [$L_61bf20] draws the two triangle lists (+108 count +100, +20106 count +104) with their textures
-extern "C" void __fastcall Tgr_Draw(BYTE* s, void*, void* dev, BYTE* b)
-{
+extern "C" void __fastcall Tgr_Draw(BYTE *s, void *, void *dev, BYTE *b) {
     Tgr_Dev(dev, 80, 136, 1);
-    Material_Select(b, 0, (BYTE*)(F(int, s, 40104)), 1, 0, 0);
+    Material_Select(b, 0, (BYTE *)(F(int, s, 40104)), 1, 0, 0);
+    if (refineMineSurface && fineMineContacts && g_p6d2078 && g_p6d2078->m_616) {
+        BYTE *item = (BYTE *)g_p6d2078->m_616 + 16;
+        const float *pose = (float *)(item + (F(int, item, 1440) ? 1792 : 500));
+        LocalSurface surface;
+        surface.grid = s;
+        surface.device = dev;
+        surface.x = pose[9];
+        surface.y = pose[10];
+        surface.step = F(float, s, 40152);
+        surface.count = 0;
+        const float dx = max(F(float,s,40136)-surface.x, surface.x-F(float,s,40140));
+        const float dy = max(F(float,s,40148)-surface.y, surface.y-F(float,s,40144));
+        surface.exterior = mine_tiles::exteriorWeight(max(dx,dy), LocalSurface::outerRadius);
+        if (surface.step > 0 && F(float, s, 40156) == surface.step &&
+            mine_tiles::nearGrid(surface.x, surface.y, F(float,s,40136), F(float,s,40140),
+                                 F(float,s,40148), F(float,s,40144), LocalSurface::outerRadius)) {
+            const MineVertex *vertices = F(MineVertex *, s, 92);
+            for (int group = 0; group < 2; ++group) {
+                if (group)
+                    Material_Select(b, 0, F(BYTE *, s, 40112), 1, 0, 0);
+                RockPass pass(s,group?F(BYTE*,s,40112):nullptr);
+                surface.rock=&pass;
+                const WORD *ids = (WORD *)(s + (group ? 20106 : 108));
+                const int n = F(int, s, group ? 104 : 100);
+                int start = 0;
+                for (int i = 0; i < n; i += 3) {
+                    const MineVertex &a = vertices[ids[i]], &v = vertices[ids[i + 1]], &c = vertices[ids[i + 2]];
+                    if (surface.outside(a, v, c))
+                        continue;
+                    if (i > start) {
+                        const int hr =
+                            pass.draw(dev,vertices,F(int,s,96),ids+start,i-start);
+                        if (hr < 0)
+                            Dd_ErrorText(hr, 0);
+                    }
+                    surface.triangle(a, v, c);
+                    start = i + 3;
+                }
+                surface.flush();
+                if (start < n) {
+                    const int hr = pass.draw(dev,vertices,F(int,s,96),ids+start,n-start);
+                    if (hr < 0)
+                        Dd_ErrorText(hr, 0);
+                }
+            }
+            return;
+        }
+    }
     if (F(int, s, 100)) {
         int r = Tgr_Dev(dev, 104, 4, 530, F(int, s, 92), F(int, s, 96), s + 108, F(int, s, 100), 0);
         if (r < 0)
@@ -390,7 +912,8 @@ extern "C" void __fastcall Tgr_Draw(BYTE* s, void*, void* dev, BYTE* b)
     }
     Material_Select(b, 0, (BYTE*)(F(int, s, 40112)), 1, 0, 0);
     if (F(int, s, 104)) {
-        int r = Tgr_Dev(dev, 104, 4, 530, F(int, s, 92), F(int, s, 96), s + 20106, F(int, s, 104), 0);
+        RockPass pass(s,F(BYTE*,s,40112));
+        int r = pass.draw(dev,F(MineVertex*,s,92),F(int,s,96),(WORD*)(s+20106),F(int,s,104));
         if (r < 0)
             Dd_ErrorText(r, 0);
     }
@@ -414,6 +937,23 @@ static BYTE* Tgr_NewCells()
         CallStd(Tgr_VecCtor, p, 16, 66049, (BYTE*)Cell61bee0_Construct, FUN_50d190);
     return p;
 }
+// D2GI may expose the device only after the first BeginScene.
+static BYTE* pendingRockGrid=nullptr;
+KING_VAR(BYTE*, rockTerrain, 6f33b4)
+extern "C" void PreparePendingRock(){
+    if(shaftRock){
+        static bool ready=false;
+        if(!ready)if(auto d=RockPass::borrowDevice()){
+            RockPass::shader<true>(d);
+            ready=true;
+        }
+    }
+    // Only dereference a grid still owned by the active terrain.
+    if(!pendingRockGrid || !rockTerrain)return;
+    BYTE* mesh=F(BYTE*,rockTerrain,0);
+    if(mesh && F(BYTE*,mesh,4)==pendingRockGrid && RockPass::prepare(pendingRockGrid))
+        pendingRockGrid=nullptr;
+}
 // [$L_61bd40] (a, b): three planes of 257x257 cells (+40192) and the grid's table loaded; 0 and an error report
 // if that fails
 extern "C" int __fastcall Tgr_Setup(BYTE* s, void*, int a, int b)
@@ -429,8 +969,10 @@ extern "C" int __fastcall Tgr_Setup(BYTE* s, void*, int a, int b)
         t[2] = Tgr_NewCells();
     }
     F(BYTE**, s, 40192) = t;
-    if (t && Terrain_ReadTiles((BYTE*)t, 0, (FILE**)(F(int, s, 40196)), F(int, s, 40200)))
+    if (t && Terrain_ReadTiles((BYTE*)t, 0, (FILE**)(F(int, s, 40196)), F(int, s, 40200))) {
+        pendingRockGrid=RockPass::enabled(s) && !RockPass::prepare(s) ? s : nullptr;
         return 1;
+    }
     CallC(FUN_60aad0, 2289444628u, (const char*)s_q27_6724b0, (const char*)s_q27_685dac, 175, (const char*)s_q27_6724f8);
     return 0;
 }

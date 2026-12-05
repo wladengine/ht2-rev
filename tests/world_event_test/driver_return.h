@@ -1,5 +1,4 @@
-#include <objbase.h>
-#pragma comment(lib, "ole32.lib")
+#include "quick_slot.h"
 
 extern "C" void Car_WorldEvent(const int*, BYTE*);
 extern "C" void Ai_KillDelayedPlayers();
@@ -8,19 +7,8 @@ extern "C" int Ai_CreatePlayers();
 namespace driver_return {
 // The optional input is a read-only copy of the pre-session campaign profile.
 static void check(BYTE* settings) {
-    require(SUCCEEDED(CoInitialize(nullptr)), "COM");
-    IStorage *root = nullptr, *games = nullptr, *slot = nullptr;
-    require(SUCCEEDED(StgOpenStorage(L"respawn.pl1", nullptr, STGM_READ | STGM_SHARE_DENY_WRITE, nullptr, 0, &root)),
-            "open copied profile");
-    require(
-        SUCCEEDED(root->OpenStorage(L"listofgames", nullptr, STGM_READ | STGM_SHARE_EXCLUSIVE, nullptr, 0, &games)),
-        "listofgames");
-    require(SUCCEEDED(games->OpenStorage(L"\x0411.\x0421\x041e\x0425\x0420", nullptr,
-                                         STGM_READ | STGM_SHARE_EXCLUSIVE, nullptr, 0, &slot)),
-            "quick slot");
-    settings[24] = 1;
-    field<double>(settings, 0) = 1.;
-    ROUTINE(Ai_StartGame, 0x434780)(reinterpret_cast<const char*>(slot), 0, settings);
+    QuickSlot save;
+    save.startCampaign(settings);
 
     BYTE* head = field<BYTE*>(global(0x68b990), 0);
     auto lookup = [&](const char* id) -> BYTE* {
@@ -72,6 +60,14 @@ static void check(BYTE* settings) {
         float plane = 0.f;
         int removal[4] = {3264};
         if (generation <= 2) {
+            // Event 16 reads the human driver's state as well as the marked
+            // vehicle's height. Supply the player vehicle for this headless call.
+            static BYTE playerScene[620], playerVehicle[20640];
+            BYTE*& scene = field<BYTE*>(global(0x6d2078), 0);
+            BYTE* previousScene = scene;
+            field<BYTE*>(playerVehicle, 20636) = human;
+            field<BYTE*>(playerScene, 616) = playerVehicle;
+            scene = playerScene;
             unsigned& flags = field<unsigned>(mark, 96);
             unsigned original = flags;
             flags = (flags & ~1u) | (generation - 1);
@@ -84,6 +80,7 @@ static void check(BYTE* settings) {
             cabZ = -3.f;
             ROUTINE(Car_WorldEvent, 0x4ce300)(removal, cab);
             require((flags & 0x20000) != 0, "below the height plane");
+            scene = previousScene;
             fprintf(report, "height_event=16 physical=%d plane=0 z_above=3 removed=0 z_below=-3 marked=1\n",
                     generation - 1);
             flags = original | 0x20000;
@@ -116,9 +113,5 @@ static void check(BYTE* settings) {
                     !cargo(field<BYTE*>(mark, 520)),
                 "initial finances and orders");
     }
-    slot->Release();
-    games->Release();
-    root->Release();
-    CoUninitialize();
 }
 } // namespace driver_return

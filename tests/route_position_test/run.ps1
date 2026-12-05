@@ -27,7 +27,7 @@ try {
     if ($NegativeControl) {
         & $tc.Python "$PSScriptRoot\negative.py" "$repo\src\truck\helicopter.cpp" "$out\old-helicopter.cpp"
         if ($LASTEXITCODE) { throw 'Negative source generation failed' }
-        & "$($tc.VcDir)\bin\HostX86\x86\cl.exe" /nologo /c /O2 /GS- /Zl /GR- /EHs-c- /arch:IA32 "/I$repo\src\common" "/I$($tc.VcDir)\include" "/I$($tc.SdkRoot)\Include\$($tc.SdkVersion)\um" "/I$($tc.SdkRoot)\Include\$($tc.SdkVersion)\shared" "/I$($tc.SdkRoot)\Include\$($tc.SdkVersion)\ucrt" "/Fo$out\old-helicopter.obj" "$out\old-helicopter.cpp" 2>&1 | Tee-Object "$out\negative-compile.log"
+        & "$($tc.VcDir)\bin\HostX86\x86\cl.exe" /nologo /c /O2 /GS- /Zl /GR- /EHs-c- /arch:IA32 "/I$repo\src\common" "/I$repo\src\truck" "/I$($tc.VcDir)\include" "/I$($tc.SdkRoot)\Include\$($tc.SdkVersion)\um" "/I$($tc.SdkRoot)\Include\$($tc.SdkVersion)\shared" "/I$($tc.SdkRoot)\Include\$($tc.SdkVersion)\ucrt" "/Fo$out\old-helicopter.obj" "$out\old-helicopter.cpp" 2>&1 | Tee-Object "$out\negative-compile.log"
         if ($LASTEXITCODE) { throw 'Negative source compilation failed' }
         $link=$link.Replace(' helicopter.obj ', " `"$out\old-helicopter.obj`" ")
     }

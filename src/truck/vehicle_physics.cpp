@@ -4,6 +4,8 @@
 // geometry, and copies of the body's vectors.
 
 #include "vecmath.h"
+#include "../portable/wheel_load.h"
+#include "../portable/body_motion.h"
 
 #define F(type, p, off) (*(type*)((BYTE*)(p) + (off)))
 
@@ -281,56 +283,27 @@ KING_VAR(float, contactPairAngleScale, 64c258)
 // [FUN_4ef210]
 extern "C" void __cdecl WheelLoads_ComputeThreeWheelShares(const BYTE* w, float* out)
 {
-    double a = F(float, w, 4), b = F(float, w, 28);
-    double x = b / (b - a) * wheelPairShareScale;
-    out[0] = (float)x;
-    out[1] = (float)x;
-    out[2] = (float)(a / (a - b));
+    ht2::physics::twoAxleShares(F(float, w, 4), F(float, w, 28), false, wheelPairShareScale, out);
 }
 
 // [FUN_4ef240]
 extern "C" void __cdecl WheelLoads_ComputeFourWheelShares(const BYTE* w, float* out)
 {
-    double a = F(float, w, 4), b = F(float, w, 28);
-    double x = b / (b - a) * wheelPairShareScale;
-    out[0] = (float)x;
-    out[1] = (float)x;
-    double y = a / (a - b) * wheelPairShareScale;
-    out[3] = (float)y;
-    out[2] = (float)y;
+    ht2::physics::twoAxleShares(F(float, w, 4), F(float, w, 28), true, wheelPairShareScale, out);
 }
 
 // [FUN_4ef280]
 extern "C" void __cdecl WheelLoads_ComputeFiveWheelShares(const BYTE* w, float* out)
 {
-    double c = F(float, w, 52);
-    float s = (float)(F(float, w, 28) + (double)F(float, w, 4));
-    double k = wheelShareNumerator / (s - (c + c));
-    float kf = (float)k;
-    double v = -(k * c) * wheelPairShareScale;
-    out[0] = (float)v;
-    out[1] = (float)v;
-    out[2] = (float)v;
-    out[3] = (float)v;
-    out[4] = (float)((double)s * kf);
+    ht2::physics::tandemShares(F(float, w, 4), F(float, w, 28), F(float, w, 52), false,
+                               wheelShareNumerator, wheelPairShareScale, out, out + 4);
 }
 
 // [FUN_4ef2d0]
 extern "C" void __cdecl WheelLoads_ComputeSixWheelShares(const BYTE* w, float* out)
 {
-    double a = F(float, w, 4);
-    float s = (float)(F(float, w, 52) + (double)F(float, w, 28));
-    double k = wheelShareNumerator / (s - (a + a));
-    float kf = (float)k;
-    double m = -(k * a);
-    double h = (double)s * kf * wheelPairShareScale;
-    out[0] = (float)h;
-    out[1] = (float)h;
-    double v = m * wheelPairShareScale;
-    out[2] = (float)v;
-    out[3] = (float)v;
-    out[4] = (float)v;
-    out[5] = (float)v;
+    ht2::physics::tandemShares(F(float, w, 28), F(float, w, 52), F(float, w, 4), true,
+                               wheelShareNumerator, wheelPairShareScale, out + 2, out);
 }
 
 // whether the body leans over: its up axis (+24, +36, +48 rows) against
@@ -768,16 +741,12 @@ extern "C" void __fastcall Body_SetLoad(BYTE* self, void*, float load)
     FL(3160) = (float)(wy * (double)g_9_8);
     FL(3164) = (float)(wz * (double)g_9_8);
     int n = F(int, self, 3540);
-    float w[16];
     for (int i = 0; i < n; i++) {
         double t = x87_fabs((double)FL(9808 + i * 4) * FL(3164));
-        w[i] = (float)t;
-        if (i > 1)
-            w[i] = (float)(FL(10120) / (double)(n - 2) + t);
-        double d = FL(8060 + i * 4) - g_674414 * (double)FL(8092 + i * 4);
-        FL(8124 + i * 4) = (float)(w[i] / ((d / FL(8060 + i * 4) + wheelLoadUnit) * d));
-        FL(7484 + i * 4) = w[i];
-        FL(7320 + i * 4) = (float)(w[i] * g_64b668);
+        const float weight = static_cast<float>(i > 1 ? FL(10120) / (double)(n - 2) + t : t);
+        FL(8124 + i * 4) = ht2::physics::springRate(weight, FL(8060 + i * 4), FL(8092 + i * 4), g_674414);
+        FL(7484 + i * 4) = weight;
+        FL(7320 + i * 4) = (float)(weight * g_64b668);
         n = F(int, self, 3540);
     }
 }
@@ -786,24 +755,7 @@ extern "C" void __fastcall Body_SetLoad(BYTE* self, void*, float load)
 // [FUN_4ef330]
 extern "C" void __cdecl WheelLoads_NormalizeMomentWeights(const float* p, const float* q, float* out, int n)
 {
-    float len[8], w[8];
-    for (int i = 0; i < n; i++, q += 3) {
-        Vec3 c;
-        c.x = (float)((double)p[1] * q[2] - (double)p[2] * q[1]);
-        c.y = (float)((double)p[2] * q[0] - (double)p[0] * q[2]);
-        c.z = (float)((double)p[0] * q[1] - (double)p[1] * q[0]);
-        len[i] = (float)Vec3_Length(&c);
-    }
-    double s = wheelMomentSumBase;
-    for (int i = 0; i < n; i++) {
-        w[i] = 1.0f;
-        for (int j = 0; j < n; j++)
-            w[i] = (float)((j == i ? (double)wheelLoadUnit : (double)len[j]) * w[i]);
-        s += w[i];
-    }
-    volatile float inv = (float)(wheelLoadUnit / s);
-    for (int i = 0; i < n; i++)
-        out[i] = (float)((double)inv * w[i]);
+    ht2::physics::momentShares(p, q, n, wheelLoadUnit, wheelMomentSumBase, out);
 }
 
 extern "C" void __fastcall Body_ResetMotion(BYTE* self, void*)
@@ -1320,37 +1272,15 @@ extern "C" {
 // angular speed (+9048, its change +9060, by the inertia +8008) and the momentum turned into the body (+9024, +8868)
 void __fastcall Body_Integrate(BYTE* s, void*, const float* f, const float* t)
 {
-    double dt = F(float, s, 9512);
-    float a[3] = {(float)(dt * f[0]), (float)(dt * f[1]), (float)(dt * f[2])};
-    float* v = (float*)(s + 9012);
-    float tmp[3];
-    Vec3_AddAssign((Vec3*)v, 0, (Vec3*)tmp, (const Vec3*)a);
-    const float* n = (const float*)(s + 208);
-    double c0 = (double)n[1] * v[2] - (double)n[2] * v[1];
-    double c1 = (double)n[2] * v[0] - (double)v[2] * n[0];
-    double c2 = (double)v[1] * n[0] - (double)n[1] * v[0];
-    float w[3] = {(float)(c1 * n[2] - c2 * n[1]), (float)(c2 * n[0] - c0 * n[2]), (float)(c0 * n[1] - c1 * n[0])};
-    double l = Vec3_Length((const Vec3*)w);
-    F(float, s, 3524) = (float)l;
-    if (F(float, s, 9500) * g_bi64b6d0 > l && F(int, s, 6844) && !F(BYTE, s, 6586)) {
-        double d = (double)v[2] * n[2] + (double)v[1] * n[1] + (double)n[0] * v[0];
-        float x = (float)(d * n[0]), y = (float)(d * n[1]);
-        v[0] = x;
-        v[1] = y;
-        v[2] = (float)(d * n[2]);
-    }
-    double dr = F(float, s, 9508);
-    float b[3] = {(float)(dr * t[0]), (float)(dr * t[1]), (float)(dr * t[2])};
-    float m[3], tmp2[3], om[3], r[3];
-    Vec3_MulComponents((Vec3*)m, (const Vec3*)b, (const Vec3*)(s + 8008));
-    float* lm = (float*)(s + 9036);
-    Vec3_AddAssign((Vec3*)lm, 0, (Vec3*)tmp2, (const Vec3*)m);
-    Vec3_DivComponents((Vec3*)om, (const Vec3*)lm, (const Vec3*)(s + 8008));
-    F(float, s, 9060) = (float)((double)om[0] - F(float, s, 9048));
-    F(float, s, 9064) = (float)((double)om[1] - F(float, s, 9052));
-    F(float, s, 9068) = (float)((double)om[2] - F(float, s, 9056));
-    memcpy(s + 9048, om, 12);
-    memcpy(s + 9024, CallC<float*>(Bi_RotateBy, r, lm, s + 8868), 12);
+    const bool groundLock = F(int, s, 6844) && !F(BYTE, s, 6586);
+    const double threshold = F(float, s, 9500) * g_bi64b6d0;
+    F(float, s, 3524) = ht2::physics::integrateLinear((float*)(s + 9012), f, F(float, s, 9512),
+                                                      (const float*)(s + 208), threshold, groundLock);
+    float* momentum = (float*)(s + 9036);
+    ht2::physics::integrateAngular(momentum, (float*)(s + 9048), (float*)(s + 9060), t,
+                                   (const float*)(s + 8008), F(float, s, 9508));
+    float rotated[3];
+    memcpy(s + 9024, CallC<float*>(Bi_RotateBy, rotated, momentum, s + 8868), sizeof rotated);
 }
 
 } // extern "C"
@@ -1747,7 +1677,6 @@ KING_VAR(double, g_wf64b5b8, 64b5b8)
 KING_VAR(double, g_wf64b678, 64b678)
 KING_VAR(double, g_wf64b670, 64b670)
 KING_VAR(float, g_wf64c264, 64c264)
-KING_VAR(float, g_wf64c250, 64c250)
 
 static void Wf_Zero(BYTE* d)
 {
@@ -1771,7 +1700,7 @@ float __fastcall Wheels_DriveForces(BYTE* s)
     F(int, s, 6844) = F(float, s, 10716) > g_wf64b5b8 ? 1 : 0;
     int n = F(int, s, 3540);
     float total = 0;
-    float load[8], drive[8], brake[8], grip[8], net[8];
+    float load[8], drive[8], brake[8], grip[8];
     for (int i = 0; i < n; i++) {
         F(int, s, 6612 + i * 4) = 0;
         load[i] = 0, drive[i] = 0, brake[i] = 0, grip[i] = 0;
@@ -1782,16 +1711,16 @@ float __fastcall Wheels_DriveForces(BYTE* s)
     for (int i = 0; i < n; i++) {
         if (F(WORD, s, 6564 + i * 2))
             continue;
-        load[i] = F(float, s, 9840 + i * 4) * F(float, s, 3360 + i * 4);
-        if (F(int, s, 7092 + i * 4))
-            sum = load[i] + sum;
+        // 0x4f3101 stores the wheel load but keeps its product for the axle sum.
+        load[i] = ht2::physics::wheelLoad(F(float, s, 9840 + i * 4), F(float, s, 3360 + i * 4),
+                                          F(int, s, 7092 + i * 4) != 0, sum);
     }
     for (int i = 0; i < n; i++) {
         if (F(WORD, s, 6564 + i * 2))
             continue;
         const float* dir = (const float*)(s + 6404 + i * 12);
         if (F(int, s, 7092 + i * 4))
-            drive[i] = load[i] * F(float, s, 7316) / sum;
+            drive[i] = ht2::physics::driveForceShare(load[i], F(float, s, 7316), sum);
         float g = F(float, s, 6780 + i * 4) * load[i];
         grip[i] = g;
         if (F(int, s, 6844))
@@ -1803,16 +1732,16 @@ float __fastcall Wheels_DriveForces(BYTE* s)
             brake[i] = -brake[i];
             sg = -1;
         }
-        float d = drive[i] - brake[i];
-        net[i] = d;
-        if (x87_fabs(g) < x87_fabs(d)) {
+        // 8.1 compares grip with the difference still in the x87 register.
+        const double demand = static_cast<double>(drive[i]) - brake[i];
+        if (x87_fabs(g) < x87_fabs(demand)) {
             if (x87_fabs(drive[i]) < x87_fabs(brake[i])) {
                 if (x87_fabs(F(float, s, 3528)) > g_wf64b670) {
                     F(BYTE, s, 6596 + i) = 1;
                     F(int, s, 6612 + i * 4) = -1;
                 }
-                float k = F(float, s, 6500 + i * 4) < g_wf64c250 ? -(F(float, s, 6500 + i * 4) * load[i]) : -load[i];
-                Wf_Scale(s + 8628 + i * 12, dir, k);
+                ht2::physics::slidingBrakeForce(load[i], F(float, s, 6500 + i * 4), dir,
+                                                &F(float, s, 8628 + i * 12));
                 Wf_Zero(s + 8436 + i * 12);
                 Wf_Zero(s + 8532 + i * 12);
                 F(int, s, 3772 + i * 4) = 0;
@@ -1834,10 +1763,10 @@ float __fastcall Wheels_DriveForces(BYTE* s)
             }
         } else {
             if (x87_fabs(drive[i]) < x87_fabs(brake[i])) {
-                brake[i] = -(sg * d);
+                brake[i] = static_cast<float>(-sg * demand);
                 drive[i] = 0;
             } else {
-                drive[i] = d;
+                drive[i] = static_cast<float>(demand);
                 brake[i] = 0;
             }
             const float* fw = (const float*)(s + 2628 + i * 12);
@@ -3207,12 +3136,13 @@ void __fastcall Body_SetMass(BYTE* s, void*, float m, const Matrix* f, const Vec
     F(float, s, 3164) = (float)((double)wz * g_9_8);
     for (int i = 0; i < F(int, s, 3540); i++)
     {
-        float load = (float)x87_fabs((double)F(float, s, 9808 + i * 4) * F(float, s, 3164));
-        double L = F(float, s, 8060 + i * 4);
-        double d = L - (double)g_674414 * F(float, s, 8092 + i * 4);
-        F(float, s, 8124 + i * 4) = (float)(load / ((d / L + g_bt64c250) * d));
-        F(float, s, 7484 + i * 4) = load;
-        F(float, s, 7320 + i * 4) = (float)(load * g_64b668);
+        // 0x4ee891 stores the wheel load as float but keeps the product in ST
+        // for the spring-rate division at 0x4ee8b0.
+        double load = x87_fabs((double)F(float, s, 9808 + i * 4) * F(float, s, 3164));
+        F(float, s, 8124 + i * 4) = ht2::physics::springRate(load, F(float, s, 8060 + i * 4),
+                                                             F(float, s, 8092 + i * 4), g_674414);
+        F(float, s, 7484 + i * 4) = (float)load;
+        F(float, s, 7320 + i * 4) = (float)(F(float, s, 7484 + i * 4) * g_64b668);
     }
     if (F(int, s, 10104) == 1)
         Body_SetLoad(s, 0, F(float, s, 10120));
@@ -4569,7 +4499,8 @@ void __fastcall Body_PlainStep(BYTE* s)
         F(int, s, 3328 + 4 * i) = 0;
         memcpy(s + 8436 + 12 * i, &g_zeroVec, 12);
         Ps_Inv(inv, &F(float, s, 100 + 12 * i), &F(float, s, 6212 + 12 * i));
-        F(BYTE, s, 6595 + i) = 0;
+        // +6595 is the rear-axle summary. The following eight bytes are per wheel.
+        F(BYTE, s, 6596 + i) = 0;
     }
     const float* n = &F(float, s, 208);
     {
@@ -4915,7 +4846,7 @@ int __fastcall Body_StartSteps(BYTE* s)
         o[0] = (float)((double)m[6] * p[2] + (double)m[0] * p[0] + (double)m[3] * p[1] + m[9]);
         o[1] = (float)((double)p[2] * m[7] + (double)m[1] * p[0] + (double)m[4] * p[1] + m[10]);
         o[2] = (float)((double)p[1] * m[5] + (double)p[2] * m[8] + (double)m[2] * p[0] + m[11]);
-        F(BYTE, s, 6595 + i) = 0;
+        F(BYTE, s, 6596 + i) = 0;
     }
     const float* n = &F(float, s, 208);
     {

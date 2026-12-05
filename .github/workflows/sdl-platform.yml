@@ -1,0 +1,39 @@
+name: SDL3 window and input
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  input:
+    strategy:
+      matrix:
+        include:
+          - { os: windows-2022, preset: windows-msvc }
+          - { os: ubuntu-24.04, preset: linux-clang }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Windows SDK into the build tree
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir -p .local/sdl-sdk
+          cd .local/sdl-sdk
+          curl -fsSL --retry 3 -o sdk.zip https://github.com/libsdl-org/SDL/releases/download/release-3.2.28/SDL3-devel-3.2.28-VC.zip
+          echo 'dc8328a923643a19a53e54ca418e8e2ac49f3cf6c95e90bbebf758cd3a00c2fb  sdk.zip' | sha256sum -c -
+          unzip -q sdk.zip
+          echo "SDL3_DIR=$(cygpath -m "$PWD/SDL3-3.2.28/cmake")" >> "$GITHUB_ENV"
+      - name: Build Linux SDK for dummy video
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p .local/sdl-sdk
+          cd .local/sdl-sdk
+          curl -fsSL --retry 3 -o sdk.tar.gz https://github.com/libsdl-org/SDL/releases/download/release-3.2.28/SDL3-3.2.28.tar.gz
+          echo '1330671214d146f8aeb1ed399fc3e081873cdb38b5189d1f8bb6ab15bbc04211  sdk.tar.gz' | sha256sum -c -
+          tar -xzf sdk.tar.gz
+          cmake -S SDL3-3.2.28 -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/install" -DSDL_UNIX_CONSOLE_BUILD=ON -DSDL_X11=OFF -DSDL_WAYLAND=OFF -DSDL_TEST_LIBRARY=OFF
+          cmake --build build --parallel 4
+          cmake --install build
+          echo "CMAKE_PREFIX_PATH=$PWD/install" >> "$GITHUB_ENV"
+      - run: cmake --preset ${{ matrix.preset }} -DHT2_BUILD_SDL3=ON
+      - run: cmake --build --preset ${{ matrix.preset }}
+      - run: ctest --preset ${{ matrix.preset }} -R sdl-input

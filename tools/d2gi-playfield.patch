@@ -1,0 +1,204 @@
+--- a/D2GI/src/d2gi/d2gi.h
++++ b/D2GI/src/d2gi/d2gi.h
+@@ -50,6 +50,9 @@
+ 	D3D9::IDirect3DSurface9* m_pMSAASurf = nullptr;
+ 
+ 	HWND m_hWnd;
++    HWND m_playfield = nullptr;
++    RECT m_playfieldRect = {};
++    void PaintDisplayBars(HDC dc) const;
+ 	WNDPROC m_pfnOriginalWndProc;
+ 	DWORD m_dwOriginalWidth, m_dwOriginalHeight, m_dwOriginalBPP;
+ 
+--- a/D2GI/src/d2gi/d2gi.cpp
++++ b/D2GI/src/d2gi/d2gi.cpp
+@@ -55,6 +55,11 @@
+ 
+ 	RELEASE(m_pDev);
+ 	RELEASE(m_pD3D9);
++    if (m_playfield)
++    {
++        RemovePropA(m_hWnd, "HT2.NativeContentCoords");
++        DestroyWindow(m_playfield);
++    }
+ }
+ 
+ 
+@@ -178,6 +183,7 @@
+ 	ZeroMemory(&sParams, sizeof(sParams));
+ 	sParams.AutoDepthStencilFormat     = D3D9::D3DFMT_UNKNOWN;
+ 	sParams.EnableAutoDepthStencil     = FALSE;
++	sParams.hDeviceWindow = m_playfield;
+ 	sParams.BackBufferCount            = 1;
+ 	sParams.BackBufferWidth            = m_dwForcedWidth;
+ 	sParams.BackBufferHeight           = m_dwForcedHeight;
+@@ -1012,10 +1018,31 @@
+ }
+ 
+ 
++void D2GI::PaintDisplayBars(HDC dc) const
++{
++    RECT client;
++    GetClientRect(m_hWnd, &client);
++    const int saved = SaveDC(dc);
++    if (saved)
++    {
++        ExcludeClipRect(dc, m_playfieldRect.left, m_playfieldRect.top,
++                       m_playfieldRect.right, m_playfieldRect.bottom);
++        FillRect(dc, &client, (HBRUSH)GetStockObject(BLACK_BRUSH));
++        RestoreDC(dc, saved);
++    }
++}
++
+ LRESULT D2GI::WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
+ {
+ 	switch (uMsg)
+ 	{
++        case WM_ERASEBKGND:
++            if (m_playfield)
++            {
++                PaintDisplayBars((HDC)wParam);
++                return 1;
++            }
++            break;
+ 		case WM_MOUSEMOVE:
+ 		case WM_LBUTTONDOWN:
+ 		case WM_LBUTTONDBLCLK:
+@@ -1030,8 +1057,24 @@
+ 			INT x = GET_X_LPARAM(lParam);
+ 			INT y = GET_Y_LPARAM(lParam);
+ 
+-			x = x * m_dwOriginalWidth / m_dwForcedWidth;
+-			y = y * m_dwOriginalHeight / m_dwForcedHeight;
++            if (m_playfield)
++            {
++                const POINT pixel = {x, y};
++                if (!PtInRect(&m_playfieldRect, pixel) &&
++                    (uMsg == WM_LBUTTONDOWN || uMsg == WM_LBUTTONDBLCLK ||
++                     uMsg == WM_RBUTTONDOWN || uMsg == WM_RBUTTONDBLCLK ||
++                     uMsg == WM_MBUTTONDOWN || uMsg == WM_MBUTTONDBLCLK))
++                    return 0;
++                x = MulDiv(x - m_playfieldRect.left, m_dwOriginalWidth,
++                           m_playfieldRect.right - m_playfieldRect.left);
++                y = MulDiv(y - m_playfieldRect.top, m_dwOriginalHeight,
++                           m_playfieldRect.bottom - m_playfieldRect.top);
++            }
++            else
++            {
++                x = x * m_dwOriginalWidth / m_dwForcedWidth;
++                y = y * m_dwOriginalHeight / m_dwForcedHeight;
++            }
+ 
+ 			lParam = MAKELPARAM(x, y);
+ 			break;
+@@ -1085,14 +1128,25 @@
+ 		dwWinExStyle = 0;
+ 	}
+ 
+-	const INT nDisplayWidth = GetSystemMetrics(SM_CXSCREEN);
+-	const INT nDisplayHeight = GetSystemMetrics(SM_CYSCREEN);
+-	const INT nWinWidth = std::min(nDisplayWidth, (INT)D2GIConfig::GetVideoWidth());
+-	const INT nWinHeight = std::min(nDisplayHeight, (INT)D2GIConfig::GetVideoHeight());
+-	const INT nWinX = (nDisplayWidth - nWinWidth) / 2;
+-	const INT nWinY = (nDisplayHeight - nWinHeight) / 2;
+-
+-	RECT rtWindowRect = { nWinX, nWinY, nWinX+nWinWidth, nWinY+nWinHeight };
++    MONITORINFO monitor = {sizeof(monitor)};
++    if (!GetMonitorInfo(MonitorFromWindow(m_hWnd, MONITOR_DEFAULTTONEAREST), &monitor))
++        SetRect(&monitor.rcMonitor, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
++
++    const bool fullscreen = D2GIConfig::GetWindowMode() == WINDOWMODE::BORDERLESS;
++    const INT displayWidth = monitor.rcMonitor.right - monitor.rcMonitor.left;
++    const INT displayHeight = monitor.rcMonitor.bottom - monitor.rcMonitor.top;
++    const INT requestedWidth = D2GIConfig::GetVideoWidth();
++    const INT requestedHeight = D2GIConfig::GetVideoHeight();
++    const INT nWinWidth = fullscreen ? displayWidth : std::min(displayWidth, requestedWidth);
++    const INT nWinHeight = fullscreen ? displayHeight : std::min(displayHeight, requestedHeight);
++    const INT nWinX = monitor.rcMonitor.left + (displayWidth - nWinWidth) / 2;
++    const INT nWinY = monitor.rcMonitor.top + (displayHeight - nWinHeight) / 2;
++    const bool aspect = fullscreen ||
++        (D2GIConfig::GetWindowMode() == WINDOWMODE::WINDOWED && nWinWidth * 3 != nWinHeight * 4);
++
++    m_dwForcedWidth = aspect ? requestedHeight * 4 / 3 : nWinWidth;
++    m_dwForcedHeight = aspect ? requestedHeight : nWinHeight;
++    RECT rtWindowRect = {nWinX, nWinY, nWinX + nWinWidth, nWinY + nWinHeight};
+ 	AdjustWindowRectEx(&rtWindowRect, dwWinStyle, FALSE, dwWinExStyle);
+ 
+ 	SetWindowLong(m_hWnd, GWL_STYLE, dwWinStyle);
+@@ -1102,8 +1156,27 @@
+ 	// The window is already active, but the original WndProc didn't let the window style to change the first time - invalidate the nonclient area to force it to repaint.
+ 	SendMessage(m_hWnd, WM_NCACTIVATE, TRUE, NULL);
+ 
+-	m_dwForcedWidth = nWinWidth;
+-	m_dwForcedHeight = nWinHeight;
++    if (aspect)
++    {
++        const int fieldHeight = std::min(nWinHeight, nWinWidth * 3 / 4);
++        const int fieldWidth = fieldHeight * 4 / 3;
++        const int x = (nWinWidth - fieldWidth) / 2;
++        const int y = (nWinHeight - fieldHeight) / 2;
++        SetRect(&m_playfieldRect, x, y, x + fieldWidth, y + fieldHeight);
++        if (!m_playfield)
++            m_playfield = CreateWindowExW(WS_EX_NOPARENTNOTIFY, L"STATIC", nullptr,
++                WS_CHILD | WS_VISIBLE | WS_DISABLED | SS_BLACKRECT,
++                x, y, fieldWidth, fieldHeight, m_hWnd, nullptr, GetModuleHandleW(nullptr), nullptr);
++        else
++            MoveWindow(m_playfield, x, y, fieldWidth, fieldHeight, TRUE);
++        if (m_playfield)
++        {
++            SetPropA(m_hWnd, "HT2.NativeContentCoords", (HANDLE)1);
++            HDC dc = GetDC(m_hWnd);
++            PaintDisplayBars(dc);
++            ReleaseDC(m_hWnd, dc);
++        }
++    }
+ }
+ 
+ std::vector<D3D9::D3DDISPLAYMODE> D2GI::GetDisplayModes() {
+--- a/D2GI/D2GI.vcxproj
++++ b/D2GI/D2GI.vcxproj
+@@ -66,9 +66,6 @@
+       <ModuleDefinitionFile>d2gi.def</ModuleDefinitionFile>
+     </Link>
+     <PreBuildEvent />
+-    <PostBuildEvent>
+-      <Command>copy /y "$(TargetPath)" "$(D2DIR)\$(TargetFileName)"</Command>
+-    </PostBuildEvent>
+     <FxCompile>
+       <ShaderModel>2.0</ShaderModel>
+       <HeaderFileOutput>%(RelativeDir)\%(Filename).h</HeaderFileOutput>
+@@ -94,9 +91,6 @@
+       <ModuleDefinitionFile>d2gi.def</ModuleDefinitionFile>
+     </Link>
+     <PreBuildEvent />
+-    <PostBuildEvent>
+-      <Command>copy /y "$(TargetPath)" "$(D2DIR)\$(TargetFileName)"</Command>
+-    </PostBuildEvent>
+     <FxCompile>
+       <ShaderModel>2.0</ShaderModel>
+       <HeaderFileOutput>%(RelativeDir)\%(Filename).h</HeaderFileOutput>
+@@ -124,7 +118,7 @@
+       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">false</ExcludedFromBuild>
+     </ClCompile>
+     <ClCompile Include="src\d2gi\d2gi_enums.cpp" />
+-    <ClCompile Include="src\d2gi\d2gi_hooks.cpp" />
++    <ClCompile Include="src\d2gi\d2gi_no_hooks.cpp" />
+     <ClCompile Include="src\d2gi\d2gi_ib_container.cpp" />
+     <ClCompile Include="src\d2gi\d2gi_minimap.cpp" />
+     <ClCompile Include="src\d2gi\d2gi_mipmap_surf.cpp" />
+@@ -139,7 +133,6 @@
+     <ClCompile Include="src\d2gi\d2gi_vb_container.cpp" />
+     <ClCompile Include="src\d2gi\d2gi_zbuf_surf.cpp" />
+     <ClCompile Include="src\d2gi\ScreenGrab\ScreenGrab9.cpp" />
+-    <ClCompile Include="src\d2gi\Utils\Patterns.cpp" />
+     <ClCompile Include="src\d3d\d3d_device.cpp" />
+     <ClCompile Include="src\d3d\d3d_direct3d.cpp" />
+     <ClCompile Include="src\ddraw\dd_ddraw.cpp" />
+--- /dev/null
++++ b/D2GI/src/d2gi/d2gi_no_hooks.cpp
+@@ -0,0 +1,5 @@
++#include "../common/d3d7.h"
++#include "d2gi_hooks.h"
++
++// The SDL3 rebuild uses its own input and game-side fixes.
++void D2GIHookInjector::InjectHooks(const HookOptions&) {}

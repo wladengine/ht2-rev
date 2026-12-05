@@ -4,9 +4,26 @@
 
 #include "car.h"
 #include "vecmath.h"
+#include <stdio.h>
 
 #define F(type, p, off) (*(type*)((BYTE*)(p) + (off)))
 
+extern "C" BYTE* __cdecl Moving_Find(BYTE*);
+extern "C" FILE* PlaytestTrace();
+extern "C" void CaptureContact(const char* phase, BYTE* item, BYTE* record, int result)
+{
+    const float* point = (const float*)(record + 52);
+    if (point[0] >= -10000 && point[0] <= 10000 && point[1] >= -10000 && point[1] <= 10000) return;
+    FILE* f = PlaytestTrace();
+    if (!f) return;
+    BYTE* partner = Moving_Find(F(BYTE*, record, 116));
+    BYTE* room = F(BYTE*, item, 800);
+    fprintf(f, "contact,%lu,%s,item=%p:%s,partner_id=%p,partner=%s,room=%s,result=%x,point=%.9g %.9g %.9g,normal=%.9g %.9g %.9g\n",
+            GetTickCount(), phase, item, F(char*,item,12) ? F(char*,item,12) : "-", F(BYTE*,record,116),
+            partner && F(char*,partner,12) ? F(char*,partner,12) : "-", room && F(char*,room,12) ? F(char*,room,12) : "-",
+            result, point[0],point[1],point[2],F(float,record,64),F(float,record,68),F(float,record,72));
+    fflush(f);
+}
 typedef char AsmLabel[1];
 extern "C" int __cdecl atoi(const char* s);
 extern "C" int __cdecl fputc(int c, FILE* f);
@@ -1602,6 +1619,7 @@ int __cdecl Item_BodyContact(BYTE* s, const Matrix* m, float* scale, float* dept
             F(Vec3, q, 64) = *(const Vec3*)n;
         }
     }
+    CaptureContact("item-query", s, q, kind);
     float d2 = (float)Vec3_Dot(&d, &d);
     double m2x = Vec3_Dot(&v, &v);
     float m2 = (float)m2x;
@@ -2574,6 +2592,7 @@ void __fastcall MovingItem_Step(BYTE* s, void*, int fl, float k)
         memcpy(s + (idx + 170) * 12, s + 428, 12);
         memcpy(s + idx * 208 + 2104, s + 1464, 208);
     }
+    CaptureContact("step", s, s + 1464, F(int, s, 1672));
     Mx_Check(s + 1516, &g_mx67d788, 10000.0f);
     Mx_Check(s + 1528, &g_mx67d76c, 2.0f);
     if (F(int, s, 1672))

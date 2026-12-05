@@ -5,6 +5,7 @@
 // entries.
 
 #include "car.h"
+#include "../engine/panel_text.h"
 #include "vecmath.h"
 #include "x87.h"
 
@@ -2843,7 +2844,12 @@ int __fastcall SmokePuff_Step(BYTE* s)
     Vec3_TransformPoint((Vec3*)sp, 0, (const Matrix*)m);
     float t[3];
     Vec3_MulAssign((Vec3*)sp, 0, (Vec3*)t, (float)(dt * (double)F(float, s, 188) + g_effectOne));
-    Vec3_AddAssign((Vec3*)(s + 76), 0, (Vec3*)t, (const Vec3*)sp);
+    // The rotating component is a world velocity, as is the wind below.
+    // Integrate a copy so the next update still starts with the full velocity.
+    const Vec3& spin = *(const Vec3*)sp;
+    Vec3 displacement;
+    displacement.Set(spin.x * dt, spin.y * dt, spin.z * dt);
+    Vec3_AddAssign((Vec3*)(s + 76), 0, (Vec3*)t, &displacement);
     float* p = (float*)(s + 76);
     const float* r = (const float*)(s + 160);
     if (BYTE* w = g_rp7025b8) {
@@ -4451,8 +4457,13 @@ void __fastcall Mirror_Draw(BYTE* s, void*)
         Matrix_Translation(&T, pos);
         Matrix_Multiply(&X, Matrix_RotationZ(&R, 3.1415925f), &T);
         Mv_SetMode(g_mvCam, 0, 0, X);
+        // The legacy mode provides the frame and its right margin. Retain that margin
+        // when the native field width differs from the selected video mode.
+        static const int modeWidths[] = {640,800,1024,1600};
+        const int mode = (F(int,g_ps6cec70,408)&240)/16-1;
         x0 = g_mv6f6a3c;
-        y0 = g_mv6f6a40;
+        if (mode >= 0 && mode < 4) x0 += W-modeWidths[mode];
+        y0 = g_mv6f6a40 + panel_text::DashboardHeight(H) - 50;
     }
     else
     {
@@ -4489,6 +4500,7 @@ void __fastcall Mirror_Draw(BYTE* s, void*)
         double fx = (double)hx * off.x / off.y + hx;
         x0 = (int)(fx - g_mvW / 2);
         y0 = (int)((double)(H / 2) - (double)hx * off.z / off.y - g_mvH / 2);
+        if (y0 < panel_text::DashboardHeight(H)) y0 = panel_text::DashboardHeight(H);
         if (x0 < 0 || x0 + g_mvW >= W - 1)
             return;
     }

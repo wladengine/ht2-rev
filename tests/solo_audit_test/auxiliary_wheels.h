@@ -1,10 +1,28 @@
 #include <math.h>
+#include "../physics/plane_samples.h"
 
 extern "C" void __fastcall Car_TakeContacts(BYTE*, void*, BYTE*, BYTE*);
 extern "C" float* __cdecl Vec3_PlaneHit(float*, float*, float*, float*, float*);
 extern "C" float* __cdecl Vec3_PlaneHitT(float*, float*, float*, float*, float*, double*);
 
 namespace auxiliary_wheels {
+static bool CheckRoadPlanes() {
+    auto ref = reinterpret_cast<decltype(&Vec3_PlaneHitT)>(0x4e6502);
+    std::uint32_t seed = 0x81, digest = 2166136261u;
+    int points = 0, fractions = 0;
+    for (int i = 0; i < 4096; ++i) {
+        auto ray = plane_samples::next(seed);
+        float expected[3], actual[3];
+        double referenceT, t;
+        ref(expected, ray.plane, ray.normal, ray.origin, ray.direction, &referenceT);
+        Vec3_PlaneHitT(actual, ray.plane, ray.normal, ray.origin, ray.direction, &t);
+        points += memcmp(expected, actual, sizeof actual) != 0;
+        fractions += t != referenceT;
+        digest = plane_samples::hashHit(digest, expected, referenceT);
+    }
+    printf("road plane intersections=4096 steam=%08x pointErrors=%d fractionErrors=%d\n", digest, points, fractions);
+    return !points && !fractions;
+}
 static bool CheckPlanes() {
     auto refHit = reinterpret_cast<decltype(&Vec3_PlaneHit)>(0x4e6490);
     auto refHitT = reinterpret_cast<decltype(&Vec3_PlaneHitT)>(0x4e6502);

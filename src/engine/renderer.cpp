@@ -5,7 +5,20 @@
 // mip levels and surfaces, and bitmaps.
 
 #include "king.h"
+#include "company_panel.h"
 #include "x87.h"
+#include "scene_lights.h"
+#include <d3d.h>
+#undef small  // rpcndr.h
+#include <float.h>
+#include "headlamp_surface.h"
+#ifdef HT2_VULKAN_ROAD
+#include "vulkan_road_abi.h"
+#endif
+
+#include "headlamp_terrain_shadow.h"
+#include <map>
+#include <vector>
 
 #define F(type, p, off) (*(type*)((BYTE*)(p) + (off)))
 
@@ -56,6 +69,8 @@ extern "C" void FUN_5feace(); KING_ALIAS("_FUN_5feace", "_Span_Fill16")    // fi
 extern "C" void __fastcall Surface_Create(BYTE* s, void*, int w, int h, int bpp, DWORD flags);
 extern "C" void FUN_5b6770(); KING_ALIAS("_FUN_5b6770", "@Surface_Create@24")
 extern "C" void FUN_5e48f0(); KING_ALIAS("_FUN_5e48f0", "_Fw_Nop")
+extern "C" void __cdecl DrawPanelArt(int,int,int,int,int,int,BYTE*,int,int,int);
+extern "C" void __cdecl Dd_CopySizedSprite(int,int,int,int,int,int,BYTE*,int,int);
 extern "C" void __cdecl Image_DrawPart(BYTE* dst, BYTE* img, int* r, int x, int y);
 extern "C" void FUN_5b81c0(); KING_ALIAS("_FUN_5b81c0", "_Image_DrawPart")    // blits a bitmap (dst, bitmap, rect, x, y)
 extern "C" void __cdecl Video_SetPaletteRgb(const BYTE* rgb, DWORD first, DWORD n);
@@ -91,6 +106,645 @@ template <class... A>
 static __forceinline int Com(BYTE* com, unsigned off, A... args)
 {
     return (*(int(__stdcall**)(BYTE*, A...))(*(BYTE**)com + off))(com, args...);
+}
+
+// Add the omitted diffuse term through the vertex emissive colour. The
+// device still applies its selected lights, material, fog, textures and alpha.
+static D3DMATERIAL7 litMaterial;
+static bool haveLitMaterial;
+
+extern "C" void __cdecl Renderer_SetMeshMaterial(BYTE* device, const float* values, bool lit)
+{
+    haveLitMaterial = Com(device, 64, values) >= 0 && lit;
+    if (haveLitMaterial) memcpy(&litMaterial, values, sizeof litMaterial);
+}
+
+extern bool experimentalNightLighting;
+
+#ifdef HT2_VULKAN_ROAD
+static bool ComputeVertexColors(const MeshLightScope&,const D3DDRAWPRIMITIVESTRIDEDDATA&,
+    DWORD, const WORD*,const HeadlampFaceNormal*,HeadlampReceiver,std::vector<unsigned>&);
+#endif
+extern "C" bool shaftRock;
+extern "C" bool DrawShaftRock(int,DWORD,const void*,DWORD,const WORD*,DWORD);
+static int DrawLitStreams(int primitive, DWORD format, const void* layout, DWORD count,
+                           WORD* indices = nullptr, DWORD indexCount = 0,
+                           const HeadlampFaceNormal* faces = nullptr,
+                           HeadlampReceiver receiver = HeadlampReceiver::Ordinary, bool cliff=false)
+{
+    auto* streams = (const D3DDRAWPRIMITIVESTRIDEDDATA*)layout;
+    auto* dev = reinterpret_cast<IDirect3DDevice7*>(g_device);
+    MeshLightScope* lights = MeshLightScope::Supplemental();
+    D3DDRAWPRIMITIVESTRIDEDDATA withLight;
+    bool shaded = false;
+    bool vertexLighting = false;
+    if (haveLitMaterial && lights && (format & D3DFVF_NORMAL) &&
+        streams && streams->position.lpvData && streams->normal.lpvData) {
+        static std::vector<DWORD> colors;
+        colors.resize(count);
+        // Dense indexed meshes share their vertices between triangles.
+        const bool sparse = indices && indexCount < count;
+        const DWORD vertices = sparse ? indexCount : count;
+        const auto all = lights->All();
+        const bool filter = experimentalNightLighting && all.count >= 2 && vertices >= 16;
+        const auto& positions = streams->position;
+#ifdef HT2_VULKAN_ROAD
+        static std::vector<unsigned> computed;
+        static const bool enabled=[] {
+            wchar_t value[2]{};
+            return GetEnvironmentVariableW(L"HT2_VK_VERTEX_COLORS",value,2)==1 && value[0]==L'1';
+        }();
+        const bool onGpu=experimentalNightLighting && enabled && vertices>=256 && vertices<=65536 &&
+            (!sparse || std::all_of(indices,indices+vertices,[count](WORD index){return index<count;})) &&
+            ComputeVertexColors(*lights,*streams,vertices,sparse?indices:nullptr,faces,receiver,computed);
+        if (onGpu) {
+            for (DWORD i=0;i<vertices;++i) {
+                DWORD index=sparse?indices[i]:i;
+                DWORD alpha=0xff000000;
+                const auto& diffuse=streams->diffuse;
+                if ((format&D3DFVF_DIFFUSE) && diffuse.lpvData)
+                    alpha &= F(DWORD,diffuse.lpvData,index*diffuse.dwStride);
+                colors[index]=alpha|computed[i];
+                shaded |= computed[i]!=0;
+            }
+        } else
+#endif
+        for (DWORD first = 0; first < vertices;) {
+            const DWORD end = filter ? first + (std::min)(64ul, vertices-first) : vertices;
+            BYTE selected[255];
+            auto list = all;
+            if (filter) {
+                float low[3], high[3];
+                for (DWORD i = first; i < end; ++i) {
+                    const DWORD index = sparse ? indices[i] : i;
+                    if (index >= count) return E_INVALIDARG;
+                    const float* p = (const float*)((BYTE*)positions.lpvData + index*positions.dwStride);
+                    for (int k = 0; k < 3; ++k) {
+                        if (i == first || p[k] < low[k]) low[k] = p[k];
+                        if (i == first || p[k] > high[k]) high[k] = p[k];
+                    }
+                }
+                list = lights->ForBounds(low, high, selected);
+            }
+            for (DWORD i = first; i < end; ++i) {
+                DWORD vertex = sparse ? indices[i] : i;
+                if (vertex >= count) return E_INVALIDARG;
+                const auto& pos = streams->position;
+                const auto& normal = streams->normal;
+                const auto& diffuse = streams->diffuse;
+                DWORD alpha = 0xff000000;
+                if ((format & D3DFVF_DIFFUSE) && diffuse.lpvData)
+                    alpha &= F(DWORD, diffuse.lpvData, vertex * diffuse.dwStride);
+                DWORD rgb = !list.count ? 0 : lights->Diffuse(list, (float*)((BYTE*)pos.lpvData + vertex * pos.dwStride),
+                                            (float*)((BYTE*)normal.lpvData + vertex * normal.dwStride),
+                                            &litMaterial.diffuse.r, faces ? &faces[vertex] : nullptr, receiver);
+                colors[vertex] = alpha | rgb;
+                shaded |= rgb != 0;
+            }
+            first = end;
+        }
+        vertexLighting = true;
+        if (shaded) {
+            shaded = SUCCEEDED(dev->SetRenderState(D3DRENDERSTATE_EMISSIVEMATERIALSOURCE, D3DMCS_COLOR1));
+            vertexLighting = shaded;
+            if (shaded) {
+                withLight = *streams;
+                withLight.diffuse = {colors.data(), sizeof(DWORD)};
+                streams = &withLight;
+                format |= D3DFVF_DIFFUSE;
+            }
+        }
+    }
+    if (vertexLighting) lights->DeviceHeadlamps(false);
+    int result = cliff && DrawShaftRock(primitive,format,streams,count,indices,indexCount) ? 0 : indices ? Com(g_device, 120, primitive, format, streams, count, indices, indexCount, 0)
+                         : Com(g_device, 116, primitive, format, streams, count, 0);
+    if (vertexLighting) lights->DeviceHeadlamps(true);
+    if (shaded) {
+        dev->SetRenderState(D3DRENDERSTATE_EMISSIVEMATERIALSOURCE, D3DMCS_MATERIAL);
+    }
+    return result;
+}
+
+static BYTE* rendererWithPlayerProjector;
+static float playerLampFrame[5];
+static float playerLampRange;
+
+// Gravel and bank are separate material draws. Retain the last frame as well
+// as this one so their submission order does not break a shared toe.
+using ToePoint = std::array<float,3>;
+using ToeEdge = std::pair<ToePoint,ToePoint>;
+using ToeSlopes = std::array<headlamp_surface::GravelSlope,2>;
+using ToeNormals = std::map<ToeEdge,ToeSlopes>;
+static ToeNormals currentToe, previousToe;
+struct MineCorner {
+    headlamp_surface::GravelSlope slope{};
+    float weight=1.f;
+};
+static std::map<ToePoint,MineCorner> currentMine, previousMine;
+
+static headlamp_shadow::Terrain shadowTerrain;
+#ifdef HT2_VULKAN_ROAD
+#include "vulkan_road_draw.h"
+static unsigned roadFrame=1, packedRoadFrame;
+static std::vector<RoadPoint> roadPoints;
+static std::vector<RoadShadow> roadNodes;
+extern bool suppressPlayerRoadLamps;
+extern int GetPlayerRoadLamps(RoadLamp*);
+static bool NativeBaseRequested()
+{
+    static const bool enabled=[] {
+        wchar_t value[2]{};
+        return GetEnvironmentVariableW(L"HT2_VK_ROAD_BASE",value,2)==1 && value[0]==L'1';
+    }();
+    return enabled;
+}
+
+// Concrete already carries the CPU-refined mesh. Keep its original triangle
+// order and compute all supplemental lights, including the player's lamps.
+static bool DrawConcreteBase(MeshLightScope& lights, DWORD format,
+    const D3DDRAWPRIMITIVESTRIDEDDATA& streams, DWORD count, const WORD* indices, DWORD indexCount)
+{
+    void* device=VulkanRoadDevice();
+    if (!device || !lights.All().count) return false;
+    using Draw=bool (__cdecl*)(void*,const RoadVertex*,unsigned,RoadFrame*,const RoadShadow*,
+        const RoadPoint*,unsigned,const ColorVertex*,const ColorLight*,const ColorParams*,const WORD*,unsigned);
+    static auto draw=(Draw)GetProcAddress(GetModuleHandleW(L"ht2-road-vulkan.dll"),"RoadSurfaceDraw");
+    if (!draw || (indices && !std::all_of(indices,indices+indexCount,[count](WORD i){return i<count;}))) return false;
+    RoadFrame frame{};
+    ColorParams params{};
+    ColorLight sources[255];
+    bool shadows=false;
+    params.lights=lights.ExportColorLights(sources,shadows);
+    if (!params.lights) return false;
+    if (shadows && packedRoadFrame!=roadFrame) {
+        shadowTerrain.exportTree(roadNodes,roadPoints);
+        packedRoadFrame=roadFrame;
+    }
+    params.nodes=frame.nodeCount=shadows?(unsigned)roadNodes.size():0;
+    // Sparse draws can reference a small slice of a much larger vertex array.
+    // Dispatch the same compact index sequence as the synchronous color path.
+    const bool sparse=indices && indexCount<count;
+    const DWORD dispatched=sparse?indexCount:count;
+    params.vertices=dispatched;
+    params.receiver=(unsigned)HeadlampReceiver::Ordinary;
+    memcpy(params.material,&litMaterial.diffuse.r,12);
+    memcpy(frame.material,params.material,12);
+    static std::vector<RoadVertex> vertices;
+    static std::vector<ColorVertex> colors;
+    vertices.resize(dispatched);
+    colors.resize(dispatched);
+    for (DWORD i=0;i<dispatched;++i) {
+        auto v=headlamp_surface::Read(streams,sparse?indices[i]:i,format==0x212);
+        auto& c=colors[i];
+        lights.ExportColorVertex(c,v.position,v.normal);
+        c.point[3]=v.uv[2];
+        c.normal[3]=v.uv[3];
+        auto& out=vertices[i];
+        memcpy(out.world,c.point,12);
+        memcpy(out.local,v.position,12);
+        memcpy(out.uv,v.uv,8);
+    }
+    lights.DeviceHeadlamps(false);
+    bool drawn=draw(device,vertices.data(),dispatched,&frame,roadNodes.data(),roadPoints.data(),
+        params.nodes?(unsigned)roadPoints.size():0,colors.data(),sources,&params,sparse?nullptr:indices,indices && !sparse?indexCount:0);
+    lights.DeviceHeadlamps(true);
+    return drawn;
+}
+static bool ComputeVertexColors(const MeshLightScope& scope,const D3DDRAWPRIMITIVESTRIDEDDATA& streams,
+    DWORD count,const WORD* indices,const HeadlampFaceNormal* faces,HeadlampReceiver receiver,
+    std::vector<unsigned>& colors)
+{
+    if (!scope.All().count || !VulkanRoadDevice()) return false;
+    using Compute=bool (__cdecl*)(void*,const ColorParams*,const ColorVertex*,const ColorLight*,
+                                  const RoadShadow*,const RoadPoint*,unsigned,unsigned*);
+    static const auto compute=(Compute)GetProcAddress(GetModuleHandleW(L"ht2-road-vulkan.dll"),"RoadColors");
+    if (!compute) return false;
+    ColorParams params{};
+    ColorLight sources[255]{};
+    bool shadows=false;
+    params.lights=scope.ExportColorLights(sources,shadows);
+    if (!params.lights) return false;
+    params.vertices=count;
+    params.receiver=(unsigned)receiver;
+    memcpy(params.material,&litMaterial.diffuse.r,12);
+    if (shadows && packedRoadFrame!=roadFrame) {
+        shadowTerrain.exportTree(roadNodes,roadPoints);
+        packedRoadFrame=roadFrame;
+    }
+    params.nodes=shadows?(unsigned)roadNodes.size():0;
+    static std::vector<ColorVertex> input;
+    input.resize(count);
+    colors.resize(count);
+    for (DWORD i=0;i<count;++i) {
+        DWORD index=indices?indices[i]:i;
+        const auto& p=streams.position;
+        const auto& n=streams.normal;
+        auto& v=input[i];
+        scope.ExportColorVertex(v,(const float*)((BYTE*)p.lpvData+index*p.dwStride),
+                                  (const float*)((BYTE*)n.lpvData+index*n.dwStride));
+        const HeadlampFaceNormal face=faces?faces[index]:HeadlampFaceNormal{};
+        memcpy(v.face,&face,sizeof(face));
+    }
+    return compute(borrowRoad(),&params,input.data(),sources,roadNodes.data(),roadPoints.data(),
+                   params.nodes?(unsigned)roadPoints.size():0,colors.data());
+}
+#endif
+
+
+bool TerrainBlocksPlayerLamp(const float* lamp,const double* receiver)
+{
+    return shadowTerrain.blocks(lamp,receiver);
+}
+
+void FinishHeadlampToeFrame()
+{
+
+#ifdef HT2_VULKAN_ROAD
+    ++roadFrame;
+#endif
+    shadowTerrain.finishFrame();
+    previousToe.swap(currentToe);
+    currentToe.clear();
+    previousMine.swap(currentMine);
+    currentMine.clear();
+}
+
+static ToePoint ToeWorldPoint(const headlamp_surface::Vertex& v, const float* m)
+{
+    ToePoint p{};
+    for (int k=0;k<3;++k)
+        p[k]=v.position[0]*m[k]+v.position[1]*m[k+3]+v.position[2]*m[k+6]+m[k+9];
+    return p;
+}
+
+static bool FinitePoint(const ToePoint& p)
+{
+    return std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]);
+}
+
+// Use the last complete frame, never a partial sum that depends on
+// draw order. Newly visible corners fall back to their local slope.
+static void ShareMineSlopes(const D3DDRAWPRIMITIVESTRIDEDDATA& in, DWORD count,
+                            const float* m,std::vector<headlamp_surface::GravelSlope>& slopes,
+                            std::vector<float>& weights)
+{
+    for(DWORD i=0;i<count;++i){
+        auto& s=slopes[i];
+        if(!(s[2]>0)) continue;
+        const auto p=ToeWorldPoint(headlamp_surface::Read(in,i,false),m);
+        if(!FinitePoint(p)) continue;
+        auto& total=currentMine[p];
+        for(int k=0;k<3;++k) total.slope[k]+=s[k];
+        total.weight=(std::min)(total.weight,weights[i]);
+        auto prior=previousMine.find(p);
+        if(prior!=previousMine.end()){
+            s=prior->second.slope;
+            weights[i]=(std::min)(weights[i],prior->second.weight);
+        }
+    }
+}
+
+static void BankToeSlopes(const D3DDRAWPRIMITIVESTRIDEDDATA& in, DWORD count, const WORD* indices,
+                          DWORD n, const float* m, std::vector<headlamp_surface::GravelSlope>& slopes)
+{
+    slopes.assign(count,{});
+    if (currentToe.empty() && previousToe.empty()) return;
+    std::vector<ToePoint> positions(count);
+    for (DWORD i=0;i<count;++i)
+        positions[i]=ToeWorldPoint(headlamp_surface::Read(in,i,false),m);
+
+    // Match both endpoints, then share the result with every bank triangle
+    // incident on the toe. This also covers faces touching it at one corner.
+    for (DWORD i=0;i+2<n;i+=3) {
+        for (int k=0;k<3;++k) {
+            WORD lo=indices[i+k], hi=indices[i+(k+1)%3];
+            if (lo>=count || hi>=count || !FinitePoint(positions[lo]) || !FinitePoint(positions[hi])) continue;
+            if (positions[hi]<positions[lo]) std::swap(lo,hi);
+            ToeEdge key{positions[lo],positions[hi]};
+            for (const auto* frame : {&currentToe,&previousToe}) {
+                auto found=frame->find(key);
+                if (found!=frame->end()) {
+                    slopes[lo]=found->second[0];
+                    slopes[hi]=found->second[1];
+                    break;
+                }
+            }
+        }
+    }
+}
+
+static int DrawMeshStreams(BYTE* renderer, const BYTE* material, int primitive, DWORD format, const void* layout, DWORD count,
+                           WORD* indices = nullptr, DWORD indexCount = 0)
+{
+    auto in = *static_cast<const D3DDRAWPRIMITIVESTRIDEDDATA*>(layout);
+    auto drawSurface = [&](int prim, const void* data, DWORD vertices, WORD* ix, DWORD elements,
+                           const HeadlampFaceNormal* normals=nullptr, HeadlampReceiver target=HeadlampReceiver::Ordinary) {
+#ifdef HT2_VULKAN_ROAD
+        if (experimentalNightLighting && NativeBaseRequested() && !strcmp((const char*)material,"mat_concrete") &&
+            haveLitMaterial && prim==D3DPT_TRIANGLELIST && (format==0x112 || format==0x212) &&
+            (ix?(std::min)(vertices,elements):vertices)>=256 && vertices<=65536 && !normals) {
+            auto* lights=MeshLightScope::Supplemental();
+            const auto& input=*static_cast<const D3DDRAWPRIMITIVESTRIDEDDATA*>(data);
+            if (lights && input.position.lpvData && input.normal.lpvData && input.textureCoords[0].lpvData &&
+                (format!=0x212 || input.textureCoords[1].lpvData) &&
+                DrawConcreteBase(*lights,format,input,vertices,ix,elements)) return 0;
+        }
+#endif
+        return DrawLitStreams(prim,format,data,vertices,ix,elements,normals,target,
+            shaftRock && material && (!strcmp((char*)material,"mat_mount3") || !strcmp((char*)material,"mat_mount4")));
+    };
+    const DWORD n = indices ? indexCount : count;
+    if (!experimentalNightLighting || renderer != rendererWithPlayerProjector || (format != 0x112 && format != 0x212) ||
+        primitive < D3DPT_TRIANGLELIST || primitive > D3DPT_TRIANGLEFAN || n < 3 ||
+        !in.position.lpvData || !in.normal.lpvData || !in.textureCoords[0].lpvData || (format == 0x212 && !in.textureCoords[1].lpvData))
+        return drawSurface(primitive, layout, count, indices, indexCount);
+    using namespace headlamp_surface;
+    // The stock fir and broadleaf meshes are texture-cutout cards. A lit
+    // corner can change the brightness of an entire distant crown.
+    const char* name = reinterpret_cast<const char*>(material);
+    // Stock warning, speed-limit and lane signs have separate front/back materials.
+    if (!strncmp(name, "mat_Z", 5)) {
+        static const char* const faces[] = {"zigzag", "turnR", "spl20", "spl40", "spl60", "spl80",
+            "splend", "minuslane", "pluslane", "cross", "detourR", "closed", "noenter",
+            "onewayL", "onewayR", "endoneway", "park", "repair", "gas"};
+        for (const char* suffix : faces)
+            if (!strcmp(name + 5, suffix))
+                return DrawLitStreams(primitive, format, layout, count, indices, indexCount, nullptr,
+                                      HeadlampReceiver::SignFront);
+    }
+    const bool highway = !strcmp(name, "mat_road3") || !strcmp(name, "mat_road");
+    const bool bank = !strcmp(name, "mat_slope1") || !strcmp(name, "mat_slope2");
+    const auto receiver = highway ? HeadlampReceiver::Highway :
+        bank ? HeadlampReceiver::Bank : HeadlampReceiver::Ordinary;
+    static std::vector<std::array<float,3>> rampNormals;
+    if (primitive == D3DPT_TRIANGLELIST && !strcmp(name,"mat_road2") &&
+        PlanarRampNormals(in,count,indices,n,rampNormals)) {
+        in.normal = {rampNormals.data(), sizeof(rampNormals[0])};
+        layout = &in;
+    }
+    const bool tree = !strcmp(name, "tree67") || !strcmp(name, "tree89");
+    const bool shadowGround = !strncmp(name,"mat_grass",9) || bank || !strcmp(name,"mat_gravel");
+    const float reach = (tree || shadowGround) ? (std::max)(roadSamplingDistance, playerLampRange) : roadSamplingDistance;
+    const bool gravel = !strcmp(name, "mat_gravel");
+    // Highway lanes and paved entrances share edges with conflicting authored normals.
+    const bool grass = !strcmp(name, "mat_grass1");
+    const bool mineFloor = (primitive==D3DPT_TRIANGLELIST || primitive==D3DPT_TRIANGLESTRIP) && !strcmp(name,"mat_mount4");
+    static std::vector<float> mineWeights;
+    const bool useFaceNormals = gravel || grass || highway || mineFloor;
+    static std::vector<HeadlampFaceNormal> faces;
+    faces.clear();
+    static std::vector<GravelSlope> gravelSlopes;
+    gravelSlopes.clear();
+    static ShallowGravelEdges shallowEdges;
+    shallowEdges.clear();
+    bool collectedEdges=false;
+    static std::vector<GravelSlope> bankSlopes;
+    bankSlopes.clear();
+    static std::vector<CrestCorrection> crestCorrections;
+    crestCorrections.clear();
+    static Batch batch;
+    batch.vertices.clear();
+    batch.indices.clear();
+    const float* m = (const float*)(renderer + 5216 + 48*F(int,renderer,8236));
+    const DWORD stride = primitive == D3DPT_TRIANGLELIST ? 3 : 1;
+    const bool secondUV = format == 0x212;
+    auto flush = [&]() {
+        Vertex& v = batch.vertices.front();
+        D3DDRAWPRIMITIVESTRIDEDDATA streams = {};
+        streams.position = {v.position, sizeof(Vertex)};
+        streams.normal = {v.normal, sizeof(Vertex)};
+        streams.textureCoords[0] = {v.uv, sizeof(Vertex)};
+        if (secondUV) streams.textureCoords[1] = {v.uv+2, sizeof(Vertex)};
+        int result = drawSurface(D3DPT_TRIANGLELIST, &streams, (DWORD)batch.vertices.size(),
+                                    batch.indices.data(), (DWORD)batch.indices.size(), (useFaceNormals || bank) ? faces.data() : nullptr, receiver);
+        faces.clear();
+        batch.vertices.clear();
+        batch.indices.clear();
+        return result;
+    };
+
+#ifdef HT2_VULKAN_ROAD
+    RoadFrame nativeFrame{};
+    static std::vector<RoadVertex> nativeVertices;
+    const bool nativeRoad = haveLitMaterial && litMaterial.diffuse.a>=.999f && (highway || bank || gravel || !strncmp(name,"mat_road",8) || !strncmp(name,"mat_grass",9))
+        && VulkanRoadDevice() && GetPlayerRoadLamps(nativeFrame.lamps);
+    const bool nativeBase=NativeBaseRequested() && nativeRoad && !strncmp(name,"mat_road",8);
+    static std::vector<ColorVertex> baseCorners;
+    if(nativeBase) baseCorners.clear();
+    if (nativeRoad) {
+        nativeVertices.clear();
+        memcpy(nativeFrame.material, &litMaterial.diffuse.r, 3 * sizeof(float));
+    }
+#endif
+    // Leave untouched draws in their original indexed/strided form. Once a
+    // split is needed, replay its unchanged prefix and emit the whole draw.
+    DWORD firstSplit = n;
+    for (DWORD i = 2; i < n;) {
+        DWORD ia = primitive == D3DPT_TRIANGLEFAN ? 0 : i-2, ib = i-1, ic = i;
+        if (primitive == D3DPT_TRIANGLESTRIP && (i & 1)) std::swap(ia,ib);
+        if (indices) { ia = indices[ia]; ib = indices[ib]; ic = indices[ic]; }
+        if (ia >= count || ib >= count || ic >= count) return E_INVALIDARG;
+        Vertex a = Read(in,ia,secondUV), b = Read(in,ib,secondUV), c = Read(in,ic,secondUV);
+        if (shadowGround && (i >= firstSplit || firstSplit == n)) {
+            const auto pa=ToeWorldPoint(a,m), pb=ToeWorldPoint(b,m), pc=ToeWorldPoint(c,m);
+            // Include triangles crossing the lamp's range even if all three
+            // corners are outside. Camera-relative clipping would drop crests.
+            bool nearby=FinitePoint(pa) && FinitePoint(pb) && FinitePoint(pc);
+            for (int k=0;k<2 && nearby;++k)
+                nearby=(std::min)({pa[k],pb[k],pc[k]})<=playerLampFrame[k]+reach &&
+                       (std::max)({pa[k],pb[k],pc[k]})>=playerLampFrame[k]-reach;
+            if (nearby) shadowTerrain.add(pa,pb,pc);
+        }
+        HeadlampFaceNormal face{};
+        bool shadeTransition = false;
+        bool toeCandidate = false;
+        bool split = i >= firstSplit || firstSplit == n;
+        if (split && useFaceNormals && !mineFloor) face = GroundHeadlampNormal(a,b,c,m,gravel || grass);
+        split = split && (face.weight > 0.f || CanReceiveBeam(a,b,c,m,playerLampFrame));
+        if (split) {
+            const BeamPoint pa = InBeamFrame(a,m,playerLampFrame), pb = InBeamFrame(b,m,playerLampFrame),
+                            pc = InBeamFrame(c,m,playerLampFrame);
+            const float target = TargetEdgeSquared(pa,pb,pc);
+            const bool inBeam = InFootprint(pa,pb,pc,reach);
+            toeCandidate = inBeam && (bank || gravel) && indices && primitive == D3DPT_TRIANGLELIST;
+            if (mineFloor && inBeam) {
+                if (gravelSlopes.empty()) {
+                    MineFloorSlopes(in,count,indices,n,m,gravelSlopes,mineWeights,primitive==D3DPT_TRIANGLESTRIP);
+                    ShareMineSlopes(in,count,m,gravelSlopes,mineWeights);
+                }
+                if (mineWeights[ia] || mineWeights[ib] || mineWeights[ic])
+                    face.weight=1.f;
+            }
+            if (!inBeam) face = {};
+            else if (gravel && face.weight < 1.f && indices && primitive == D3DPT_TRIANGLELIST) {
+                if (crestCorrections.empty()) GravelCrestCorrections(in,count,indices,n,m,crestCorrections);
+                if (gravelSlopes.empty()) GravelCornerSlopes(in,count,indices,n,m,gravelSlopes);
+                shadeTransition = crestCorrections[ia][3] || crestCorrections[ib][3] || crestCorrections[ic][3] ||
+                                  gravelSlopes[ia][2] || gravelSlopes[ib][2] || gravelSlopes[ic][2];
+            }
+            split = inBeam &&
+                    (EdgeSquared(a,b,m)>target || EdgeSquared(b,c,m)>target || EdgeSquared(c,a,m)>target);
+        }
+
+#ifdef HT2_VULKAN_ROAD
+        // Preserve the per-corner slope and seam logic below. The GPU samples
+        // lighting within each source triangle, so its geometry stays coarse.
+        if (nativeRoad) { split=false;firstSplit=2; }
+#endif
+        if (firstSplit == n) {
+            if (!split && !face.weight && !shadeTransition && !toeCandidate) { i += stride; continue; }
+            firstSplit = i;
+            if (i != 2) { i = 2; continue; }
+        }
+        WORD aIndex = batch.Add(a), bIndex = batch.Add(b), cIndex = batch.Add(c);
+        if (split && secondUV) DrawRoadPatch(batch,aIndex,bIndex,cIndex,m,playerLampFrame,reach);
+        else if (split) batch.Split(aIndex,bIndex,cIndex,m,playerLampFrame,12,reach);
+        else batch.Triangle(aIndex,bIndex,cIndex);
+        if (useFaceNormals || bank) faces.resize(batch.vertices.size(), face);
+        if (gravel && face.weight == 1.f && indices && primitive == D3DPT_TRIANGLELIST) {
+            if (gravelSlopes.empty()) GravelCornerSlopes(in,count,indices,n,m,gravelSlopes);
+            ShadeGravelTriangle(a,b,c,gravelSlopes[ia],gravelSlopes[ib],gravelSlopes[ic],
+                                batch.vertices,aIndex,faces);
+        }
+        if (mineFloor && face.weight) {
+            ShadeGravelTriangle(a,b,c,gravelSlopes[ia],gravelSlopes[ib],gravelSlopes[ic],
+                                batch.vertices,aIndex,faces,{mineWeights[ia],mineWeights[ib],mineWeights[ic]});
+        }
+        if (grass && face.weight > 0.f && indices && primitive == D3DPT_TRIANGLELIST) {
+            // Mild grass grades share one headlamp slope at each indexed corner.
+            // Fade back to the authored normal as the bank steepens.
+            if (gravelSlopes.empty()) GravelCornerSlopes(in,count,indices,n,m,gravelSlopes);
+            const GravelSlope fallback={face.x,face.y,face.z};
+            auto slope = [&](DWORD index) -> const GravelSlope& {
+                return gravelSlopes[index][2]>0.f ? gravelSlopes[index] : fallback;
+            };
+            ShadeGravelTriangle(a,b,c,slope(ia),slope(ib),slope(ic),batch.vertices,aIndex,faces,
+                                {face.weight,face.weight,face.weight});
+        }
+        if (shadeTransition) {
+            const auto slope = GroundHeadlampNormal(a,b,c,m,true,nullptr,true);
+            if (!collectedEdges) {
+                CollectShallowGravelEdges(in,count,indices,n,m,shallowEdges);
+                collectedEdges=true;
+            }
+            const auto edgeWeights=GravelEdgeWeights(indices+i-2,slope,shallowEdges);
+            auto corner = [&](const Vertex& v, DWORD i, float edgeWeight) {
+                auto normal = CrestHeadlampNormal(v,crestCorrections[i],m,face);
+                const auto& shared = gravelSlopes[i];
+                if (normal[2] > 0 && shared[2] > 0 && slope.z > 0) {
+                    // Continue the shallow field across a gentle change of grade.
+                    // Taper its influence as the adjoining bank becomes a hard fold.
+                    const float dx = slope.x/slope.z - shared[0]/shared[2];
+                    const float dy = slope.y/slope.z - shared[1]/shared[2];
+                    const float w = (std::max)(edgeWeight,(std::min)(1.f,(.16f-std::sqrt(dx*dx+dy*dy))/.08f));
+                    for (int k=0;k<2;++k)
+                        normal[k]=(1.f-w)*normal[k]/normal[2]+w*shared[k]/shared[2];
+                    normal[2]=1.f;
+                }
+                return normal;
+            };
+            ShadeGravelTriangle(a,b,c,corner(a,ia,edgeWeights[0]),corner(b,ib,edgeWeights[1]),corner(c,ic,edgeWeights[2]),
+                                batch.vertices,aIndex,faces);
+        }
+        if (toeCandidate && gravel) {
+            const ToePoint points[]={ToeWorldPoint(a,m),ToeWorldPoint(b,m),ToeWorldPoint(c,m)};
+            for (int k=0;k<3;++k) {
+                int lo=k, hi=(k+1)%3;
+                if (!FinitePoint(points[lo]) || !FinitePoint(points[hi])) continue;
+                if (points[hi]<points[lo]) std::swap(lo,hi);
+                const auto& na=faces[aIndex+lo];
+                const auto& nb=faces[aIndex+hi];
+                if (na.weight==1.f && nb.weight==1.f && na.z>0.f && nb.z>0.f)
+                    currentToe[{points[lo],points[hi]}]={GravelSlope{na.x,na.y,na.z},GravelSlope{nb.x,nb.y,nb.z}};
+            }
+        }
+        if (toeCandidate && bank) {
+            if (bankSlopes.empty()) BankToeSlopes(in,count,indices,n,m,bankSlopes);
+            GravelSlope slopes[]={bankSlopes[ia],bankSlopes[ib],bankSlopes[ic]};
+            GravelSlope weights{};
+            for (int k=0;k<3;++k) {
+                if (slopes[k][2]>0.f) weights[k]=1.f;
+                else slopes[k]={0,0,1};
+            }
+            if (weights[0]+weights[1]+weights[2]>0.f)
+                ShadeGravelTriangle(a,b,c,slopes[0],slopes[1],slopes[2],batch.vertices,aIndex,faces,weights);
+        }
+
+#ifdef HT2_VULKAN_ROAD
+        if (nativeRoad) {
+            const Vertex* corners[] = {&a,&b,&c};
+            for (int j=0;j<3;++j) {
+                HeadlampFaceNormal correction = faces.empty() ? HeadlampFaceNormal{} : faces[aIndex+j];
+                if(nativeBase){
+                    ColorVertex v{};
+                    MeshLightScope::Supplemental()->ExportColorVertex(v,corners[j]->position,corners[j]->normal);
+                    v.point[3]=corners[j]->uv[2];
+                    v.normal[3]=corners[j]->uv[3];
+                    baseCorners.push_back(v);
+                }
+                nativeVertices.push_back(VulkanRoadVertex(*corners[j],m,correction,bank,highway));
+            }
+            batch.vertices.clear();
+            batch.indices.clear();
+            faces.clear();
+        }
+#endif
+        i += stride;
+        if (batch.indices.size() >= 3072) {
+            int result = flush();
+            if (result < 0) return result;
+        }
+    }
+
+#ifdef HT2_VULKAN_ROAD
+    if (nativeRoad) {
+        if(nativeBase && !nativeVertices.empty()){
+            using DrawBase=bool (__cdecl*)(void*,const RoadVertex*,unsigned,RoadFrame*,const RoadShadow*,
+                                           const RoadPoint*,unsigned,const ColorVertex*,const ColorLight*,const ColorParams*);
+            static auto draw=(DrawBase)GetProcAddress(GetModuleHandleW(L"ht2-road-vulkan.dll"),"RoadBaseDraw");
+            if(draw){
+                if(packedRoadFrame!=roadFrame){
+                    shadowTerrain.exportTree(roadNodes,roadPoints);
+                    packedRoadFrame=roadFrame;
+                }
+                nativeFrame.shadowFrame=roadFrame;
+                nativeFrame.nodeCount=(unsigned)roadNodes.size();
+                auto* lights=MeshLightScope::Supplemental();
+                ColorParams params{};
+                ColorLight sources[255];
+                bool shadows=false;
+                suppressPlayerRoadLamps=true;
+                params.lights=lights->ExportColorLights(sources,shadows);
+                suppressPlayerRoadLamps=false;
+                params.vertices=(unsigned)baseCorners.size();
+                params.receiver=(unsigned)receiver;
+                memcpy(params.material,nativeFrame.material,12);
+                lights->DeviceHeadlamps(false);
+                bool drawn=draw(borrowRoad(),nativeVertices.data(),params.vertices,&nativeFrame,roadNodes.data(),
+                    roadPoints.data(),(unsigned)roadPoints.size(),baseCorners.data(),sources,&params);
+                lights->DeviceHeadlamps(true);
+                if(drawn) return 0;
+            }
+        }
+        suppressPlayerRoadLamps=true;
+        const int base=DrawLitStreams(primitive,format,layout,count,indices,indexCount,nullptr,receiver);
+        suppressPlayerRoadLamps=false;
+        if (base<0 || nativeVertices.empty()) return base;
+        if (packedRoadFrame!=roadFrame) {
+            shadowTerrain.exportTree(roadNodes,roadPoints);
+            packedRoadFrame=roadFrame;
+        }
+        nativeFrame.shadowFrame = roadFrame;
+        nativeFrame.nodeCount=static_cast<unsigned>(roadNodes.size());
+        if (SubmitVulkanRoad(nativeVertices,nativeFrame,roadNodes,roadPoints)) return base;
+        // The helper has disabled itself after the failed submission. Repaint
+        // this opaque batch once so the player's lamps survive the fallback.
+        return DrawMeshStreams(renderer,material,primitive,format,layout,count,indices,indexCount);
+    }
+#endif
+    if (firstSplit == n) return drawSurface(primitive, layout, count, indices, indexCount, nullptr, receiver);
+    if (!batch.indices.empty()) return flush();
+    return 0;
 }
 
 static char* StrDup(const char* s)
@@ -163,16 +817,43 @@ void __fastcall Render_PopShade(BYTE* self, void*)
         F(int, self, 8244) = F(int, self, 8244) - 1;
 }
 
+// The software renderer has twenty inline light records. The device manager
+// has room for 255 candidates and a separate limit on simultaneous lights.
+// Keep the ABI layout and give each hardware view its own extra records.
+struct SceneLightRecord { DWORD words[20]; };
+static std::map<BYTE*, std::vector<SceneLightRecord>> extraSceneLights;
+constexpr int inlineSceneLights = 20;
+constexpr int hardwareCandidates = 255;
+KING_VAR(unsigned*, hardwareLightManager, 6ce520)
+
+static BYTE* SceneLightAt(BYTE* renderer, int index)
+{
+    if (index < inlineSceneLights)
+        return renderer + 6224 + index * 80;
+    return (BYTE*)&extraSceneLights.find(renderer)->second[index - inlineSceneLights];
+}
+
+// Set only while the last available entry belongs to an ordinary global light.
+static BYTE* rendererWithReplaceableLight;
+static int replaceableLightPriority;
+static int playerProjectorDepth;
+
 // [FUN_5adc20]
 void __fastcall Render_PopLight(BYTE* self, void*, int unused)
 {
     if (F(int, self, 8240) <= 0)
         return;
+    if (self == rendererWithReplaceableLight)
+        rendererWithReplaceableLight = nullptr;
+    if (self == rendererWithPlayerProjector && F(int, self, 8240) == playerProjectorDepth)
+        rendererWithPlayerProjector = nullptr;
     F(int, self, 8240) = F(int, self, 8240) - 1;
     Carat_ReleaseLight((int)self);
     int n = F(int, self, 8240);
     if (n > 0)
-        Light_Copy((DWORD*)(self + 7824), 0, (DWORD*)(self + 6144 + n * 80));
+        Light_Copy((DWORD*)(self + 7824), 0, (DWORD*)SceneLightAt(self, n - 1));
+    if (n == inlineSceneLights)
+        extraSceneLights.erase(self);
 }
 
 // [FUN_5adc70]
@@ -210,7 +891,12 @@ void __fastcall Render_BeginFrame(BYTE* self, void*, int window)
     g_702e7c = 0;
     for (int k = 0; k < 36; k++)
         F(int, self, 8280 + k * 4) = 0;
+    if (self == rendererWithReplaceableLight)
+        rendererWithReplaceableLight = nullptr;
+    if (self == rendererWithPlayerProjector)
+        rendererWithPlayerProjector = nullptr;
     F(int, self, 8240) = 0;
+    extraSceneLights.erase(self);
     F(int, self, 8632) = 0;
     g_702e6c = 0;
     if (window >= 0)
@@ -233,6 +919,8 @@ void __fastcall Render_EndFrame(BYTE* self, void*)
     }
     for (int i = 0; i < 5; i++)
         Com(g_device, 140, i, 0);
+    if (!F(int, self, 8240))
+        extraSceneLights.erase(self);
 }
 
 // [FUN_5af350]
@@ -305,10 +993,13 @@ void __fastcall Render_PopState(BYTE* self, void*)
 }
 
 // [FUN_5b6180]
+extern "C" void PreparePendingRock();
 void __cdecl Device_BeginScene()
 {
-    if (g_device)
+    if (g_device) {
         Com(g_device, 20);
+        PreparePendingRock();
+    }
 }
 
 // [FUN_5b61f0]
@@ -883,9 +1574,10 @@ typedef void (*RFn)();
 static double Lights_Sum(BYTE* self, void (*fn)(), int a, int b, bool two)
 {
     double sum = 0.0;
-    BYTE* l = self + 6224 + (F(int, self, 8240) - 1) * 80;
-    for (int n = F(int, self, 8240); n > 0; n--, l -= 80)
+    for (int n = F(int, self, 8240); n > 0; n--) {
+        BYTE* l = SceneLightAt(self, n - 1);
         sum = (two ? CallThis<double>(fn, l, a, b, 0, 0) : CallThis<double>(fn, l, a, 0, 0)) + sum;
+    }
     return sum;
 }
 
@@ -1364,7 +2056,7 @@ extern "C" long __fastcall Rn_DrawStrided(BYTE* self, void*, BYTE* mat, int prim
         memcpy(d, data, 96);
         d[8] = F(DWORD, data, F(int, mat, 48) * 8 + 32);
         d[9] = F(DWORD, data, F(int, mat, 48) * 8 + 36);
-        hr = Com(g_device, 116, prim, fvf, d, n, 0);
+        hr = DrawMeshStreams(self, mat, prim, fvf, d, n);
         while (!(F(DWORD, mat, 32) & 0x4000))
         {
             mat = Render_FirstVisible(self, 0, mat);
@@ -1373,7 +2065,7 @@ extern "C" long __fastcall Rn_DrawStrided(BYTE* self, void*, BYTE* mat, int prim
             BYTE* p = F(BYTE*, v, 4);
             d[8] = F(DWORD, p, F(int, mat, 48) * 8 + 32);
             d[9] = F(DWORD, p, F(int, mat, 48) * 8 + 36);
-            hr = Com(g_device, 116, prim, fvf, d, n, 0);
+            hr = DrawMeshStreams(self, mat, prim, fvf, d, n);
         }
     }
     else
@@ -1419,9 +2111,9 @@ extern "C" long __fastcall Rn_DrawStrided(BYTE* self, void*, BYTE* mat, int prim
             d2[5] = 4;
             r = CallC<void*>(FUN_5aba40, d, m, self + 8564);
             Vertices_Alpha((DWORD*)(self + 16880), (const BYTE*)(F(void*, p, 0)), F(int, p, 4), n, (const float*)r);
-            return Com(g_device, 116, prim, (fvf & ~0x10u) | 0x40, d2, n, 0);
+            return DrawMeshStreams(self, mat, prim, (fvf & ~0x10u) | 0x40, d2, n);
         }
-        hr = Com(g_device, 116, prim, fvf, F(BYTE*, v, 4), n, 0);
+        hr = DrawMeshStreams(self, mat, prim, fvf, F(BYTE*, v, 4), n);
     }
     if (hr)
         Sys_Log(Dd_ErrorText(hr, 0), 0);
@@ -1471,7 +2163,7 @@ extern "C" long __fastcall Rn_DrawIndexedStrided(BYTE* self, void*, BYTE* mat, i
         memcpy(d, data, 96);
         d[8] = F(DWORD, data, F(int, mat, 48) * 8 + 32);
         d[9] = F(DWORD, data, F(int, mat, 48) * 8 + 36);
-        hr = Com(g_device, 120, prim, F(DWORD, idx, 8) | fvf, d, (DWORD)F(WORD, v, 0), F(void*, idx, 32), (DWORD)F(WORD, idx, 0), 0);
+        hr = DrawMeshStreams(self, mat, prim, F(DWORD, idx, 8) | fvf, d, (DWORD)F(WORD, v, 0), F(WORD*, idx, 32), (DWORD)F(WORD, idx, 0));
         while (!(F(DWORD, mat, 32) & 0x4000))
         {
             mat = Render_FirstVisible(self, 0, mat);
@@ -1480,7 +2172,7 @@ extern "C" long __fastcall Rn_DrawIndexedStrided(BYTE* self, void*, BYTE* mat, i
             BYTE* p = F(BYTE*, v, 4);
             d[8] = F(DWORD, p, F(int, mat, 48) * 8 + 32);
             d[9] = F(DWORD, p, F(int, mat, 48) * 8 + 36);
-            hr = Com(g_device, 120, prim, F(DWORD, idx, 8) | fvf, d, (DWORD)F(WORD, v, 0), F(void*, idx, 32), (DWORD)F(WORD, idx, 0), 0);
+            hr = DrawMeshStreams(self, mat, prim, F(DWORD, idx, 8) | fvf, d, (DWORD)F(WORD, v, 0), F(WORD*, idx, 32), (DWORD)F(WORD, idx, 0));
         }
     }
     else
@@ -1529,9 +2221,9 @@ extern "C" long __fastcall Rn_DrawIndexedStrided(BYTE* self, void*, BYTE* mat, i
             d2[5] = 4;
             r = CallC<void*>(FUN_5aba40, d, m, self + 8564);
             Vertices_Alpha((DWORD*)(self + 16880), (const BYTE*)(F(void*, p, 0)), F(int, p, 4), n, (const float*)r);
-            return Com(g_device, 120, prim, (fvf & ~0x10u) | 0x40, d2, (DWORD)F(WORD, v, 0), F(void*, idx, 32), (DWORD)F(WORD, idx, 0), 0);
+            return DrawMeshStreams(self, mat, prim, (fvf & ~0x10u) | 0x40, d2, (DWORD)F(WORD, v, 0), F(WORD*, idx, 32), (DWORD)F(WORD, idx, 0));
         }
-        hr = Com(g_device, 120, prim, fvf, F(BYTE*, v, 4), (DWORD)F(WORD, v, 0), F(void*, idx, 32), (DWORD)F(WORD, idx, 0), 0);
+        hr = DrawMeshStreams(self, mat, prim, fvf, F(BYTE*, v, 4), (DWORD)F(WORD, v, 0), F(WORD*, idx, 32), (DWORD)F(WORD, idx, 0));
     }
     if (hr)
         Sys_Log(Dd_ErrorText(hr, 0), 0);
@@ -1978,64 +2670,75 @@ extern "C" void __cdecl TexPool_Return(void* surf)
 extern "C" void FUN_4cef50(); KING_ALIAS("_FUN_4cef50", "_Effect_Zero")
 extern "C" int __cdecl Mode_TextureLevel(void);
 KING_VAR(int, g_q148_702e94, 702e94)
-// [FUN_5b6530] constructor: surface s as the rectangle r (clipped to it, written back) of surface p with flags
-// (p's +12 less some bits, plus flags and 32): its size, p's format and pitch, its pixels and their address; an
-// empty one when nothing is left; a 3D surface of p only notes the texture level
-extern "C" BYTE* __fastcall SubSurface_Construct(BYTE* s, void*, BYTE* p, int* r, int flags)
+namespace {
+constexpr DWORD surfaceMultipleVideoBuffers = 0x0001;
+constexpr DWORD surfaceChildView = 0x0020;
+constexpr DWORD surfaceSixVideoBuffers = 0x0100;
+constexpr DWORD surfaceVideoBufferAllocation = 0x0200;
+constexpr DWORD surfaceAlternateProjectedPolygon = 0x0800;
+constexpr DWORD surfaceDeviceViewport = 0x1000;
+constexpr DWORD surfaceDepthBuffer = 0x4000;
+constexpr DWORD surfaceFlagsSetByChild = surfaceMultipleVideoBuffers | surfaceSixVideoBuffers |
+    surfaceVideoBufferAllocation | surfaceAlternateProjectedPolygon | surfaceDepthBuffer;
+}
+
+// [FUN_5b6530] Clip the requested rectangle against the parent and expose its
+// backing pixels through a child view. Depth row strides are in 16-bit samples.
+extern "C" BYTE* __fastcall SubSurface_Construct(BYTE* child, void*, BYTE* parent, int* rect, int flags)
 {
-    memcpy(s + 100, r, 16);
-    F(DWORD, s, 12) = (F(DWORD, p, 12) & 0xffffb4fe) | flags | 32;
-    int right = r[2] < (int)F(WORD, p, 0) ? r[2] : F(WORD, p, 0) - 1;
-    r[2] = right;
-    int bottom = r[3] < (int)F(WORD, p, 2) ? r[3] : F(WORD, p, 2) - 1;
-    r[3] = bottom;
-    int left = right < 0 ? 0 : r[0];
-    r[0] = left;
-    int top = bottom < 0 ? 0 : r[1];
-    r[1] = top;
+    memcpy(child + 100, rect, 16);
+    F(DWORD, child, 12) = (F(DWORD, parent, 12) & ~surfaceFlagsSetByChild) | flags | surfaceChildView;
+    int right = rect[2] < (int)F(WORD, parent, 0) ? rect[2] : F(WORD, parent, 0) - 1;
+    rect[2] = right;
+    int bottom = rect[3] < (int)F(WORD, parent, 2) ? rect[3] : F(WORD, parent, 2) - 1;
+    rect[3] = bottom;
+    int left = right < 0 ? 0 : rect[0];
+    rect[0] = left;
+    int top = bottom < 0 ? 0 : rect[1];
+    rect[1] = top;
     if (left > right || top > bottom || right < 0 || bottom < 0) {
-        F(WORD, s, 6) = 0;
-        F(WORD, s, 4) = 0;
-        F(WORD, s, 2) = 0;
-        F(WORD, s, 0) = 0;
-        F(int, s, 20) = 0;
-        F(int, s, 16) = 0;
-        F(int, s, 24) = 0;
-        F(int, s, 56) = 0;
-        return s;
+        F(WORD, child, 6) = 0;
+        F(WORD, child, 4) = 0;
+        F(WORD, child, 2) = 0;
+        F(WORD, child, 0) = 0;
+        F(int, child, 20) = 0;
+        F(int, child, 16) = 0;
+        F(int, child, 24) = 0;
+        F(int, child, 56) = 0;
+        return child;
     }
-    F(WORD, s, 0) = (WORD)(r[2] - r[0] + 1);
-    F(WORD, s, 2) = (WORD)(r[3] - r[1] + 1);
-    F(WORD, s, 4) = F(WORD, p, 4);
-    F(WORD, s, 6) = F(WORD, p, 6);
-    F(WORD, s, 8) = F(WORD, p, 8);
-    F(int, s, 80) = 0;
-    F(int, s, 84) = 0;
-    F(float, s, 88) = 0.5f;
-    F(BYTE, s, 92) = 0;
-    F(int, s, 120) = 0;
-    F(BYTE*, s, 96) = p;
-    F(int, s, 48) = 0;
-    F(int, s, 24) = 0;
-    F(int, s, 16) = 0;
-    F(int, s, 20) = 1;
-    F(int, s, 116) = 0;
-    if (F(DWORD, p, 12) & 0x1000) {
+    F(WORD, child, 0) = (WORD)(rect[2] - rect[0] + 1);
+    F(WORD, child, 2) = (WORD)(rect[3] - rect[1] + 1);
+    F(WORD, child, 4) = F(WORD, parent, 4);
+    F(WORD, child, 6) = F(WORD, parent, 6);
+    F(WORD, child, 8) = F(WORD, parent, 8);
+    F(int, child, 80) = 0;
+    F(int, child, 84) = 0;
+    F(float, child, 88) = 0.5f;
+    F(BYTE, child, 92) = 0;
+    F(int, child, 120) = 0;
+    F(BYTE*, child, 96) = parent;
+    F(int, child, 48) = 0;
+    F(int, child, 24) = 0;
+    F(int, child, 16) = 0;
+    F(int, child, 20) = 1;
+    F(int, child, 116) = 0;
+    if (F(DWORD, parent, 12) & surfaceDeviceViewport) {
         g_q148_702e94 = Mode_TextureLevel();
-        F(int, s, 116) = 1;
-        F(int, s, 24) = 0;
-        return s;
+        F(int, child, 116) = 1;
+        F(int, child, 24) = 0;
+        return child;
     }
-    if (F(DWORD, s, 12) & 0x4000)
-        F(BYTE*, s, 48) = F(BYTE*, p, 48) + (F(WORD, p, 8) * r[1] + r[0]) * 2;
+    if (F(DWORD, child, 12) & surfaceDepthBuffer)
+        F(BYTE*, child, 48) = F(BYTE*, parent, 48) + (F(WORD, parent, 8) * rect[1] + rect[0]) * 2;
     else
-        F(int, s, 48) = 0;
-    if (!F(BYTE*, p, 24))
-        F(int, s, 24) = 0;
+        F(int, child, 48) = 0;
+    if (!F(BYTE*, parent, 24))
+        F(int, child, 24) = 0;
     else
-        F(BYTE*, s, 24) = F(BYTE*, p, 24) + F(WORD, p, 6) * r[1] + F(WORD, s, 4) * r[0];
-    F(int, s, 56) = CallC<int>(FUN_4cef50, F(BYTE*, s, 24), F(WORD, s, 6) * F(WORD, s, 2));
-    return s;
+        F(BYTE*, child, 24) = F(BYTE*, parent, 24) + F(WORD, parent, 6) * rect[1] + F(WORD, child, 4) * rect[0];
+    F(int, child, 56) = CallC<int>(FUN_4cef50, F(BYTE*, child, 24), F(WORD, child, 6) * F(WORD, child, 2));
+    return child;
 }
 
 // ---------------------------------------------------------------------------
@@ -2072,21 +2775,21 @@ extern "C" void __fastcall Surface_Create(BYTE* s, void*, int w, int h, int bpp,
     F(int, s, 16) = 0;
     F(int, s, 20) = 1;
     F(int, s, 116) = 0;
-    if (flags & 0x1000) {
+    if (flags & surfaceDeviceViewport) {
         g_q148_702e94 = Mode_TextureLevel();
         F(int, s, 116) = 1;
         F(int, s, 24) = 0;
         return;
     }
     bool more = false;
-    if (flags & 0x200) {
+    if (flags & surfaceVideoBufferAllocation) {
         Ren149_Buffer(s, 0);
         F(WORD, s, 6) = (WORD)Video_Get7208a4();
-        if (F(BYTE, s, 12) & 1) {
+        if (F(BYTE, s, 12) & surfaceMultipleVideoBuffers) {
             Ren149_Buffer(s, 1);
             Ren149_Buffer(s, 2);
             F(int, s, 16) = 1;
-            if (F(DWORD, s, 12) & 0x100) {
+            if (F(DWORD, s, 12) & surfaceSixVideoBuffers) {
                 Ren149_Buffer(s, 3);
                 Ren149_Buffer(s, 4);
                 Ren149_Buffer(s, 5);
@@ -2105,7 +2808,7 @@ extern "C" void __fastcall Surface_Create(BYTE* s, void*, int w, int h, int bpp,
         F(int, s, 16) = 0;
         F(int, s, 20) = 1;
     }
-    if (F(DWORD, s, 12) & 0x4000) {
+    if (F(DWORD, s, 12) & surfaceDepthBuffer) {
         F(void*, s, 48) = operator new(F(WORD, s, 2) * F(WORD, s, 0) * 2);
         F(WORD, s, 8) = F(WORD, s, 0);
     } else
@@ -2214,6 +2917,7 @@ static bool Ren151_Eq(double a, double b) { return !(a < b || a > b); }
 // tables
 extern "C" void __cdecl Surface_HLine(BYTE* s, int y, int x1, int x2, int color, int raw)
 {
+    if (const auto* f=company_panel::drawing) { y=f->y(y); x1=f->x(x1); x2=f->x(x2); }
     BYTE* pal = (BYTE*)Window_RootSurface(s, 0);
     if (y < 0 || y >= (int)F(WORD, s, 2))
         return;
@@ -2276,6 +2980,7 @@ extern "C" void __cdecl Surface_HLine(BYTE* s, int y, int x1, int x2, int color,
 // [FUN_5b7f20] draws the line y1..y2 of column x on surface s like 5b7ce0 does for rows
 extern "C" void __cdecl Surface_VLine(BYTE* s, int x, int y1, int y2, int color, int raw)
 {
+    if (const auto* f=company_panel::drawing) { x=f->x(x); y1=f->y(y1); y2=f->y(y2); }
     BYTE* pal = (BYTE*)Window_RootSurface(s, 0);
     if (x < 0 || x >= (int)F(WORD, s, 0))
         return;
@@ -2417,6 +3122,7 @@ static void Ren154_TSS(void* d, int stage, int type, int v)
 // a black material (all colours 0,0,0,1, power 0) with lighting and specular states on
 static void Ren154_Material(void* d)
 {
+    haveLitMaterial = false;
     DWORD m[17] = {0, 0, 0, 0x3f800000, 0, 0, 0, 0x3f800000, 0, 0, 0, 0x3f800000, 0, 0, 0, 0x3f800000, 0};
     Ren154_RS(d, 148, 1);
     Ren154_RS(d, 145, 1);
@@ -2645,7 +3351,7 @@ extern "C" int __fastcall Render_ClipSphere(BYTE* s, void*, const float* sp)
     c[3] = sp[3];
     int best = 0;
     for (int i = n - 1; i >= 0; i--) {
-        int r = Light_ReachesSphere((int*)(s + 6224 + i * 80), 0, c);
+        int r = Light_ReachesSphere((int*)SceneLightAt(s, i), 0, c);
         if (r > best)
             best = r;
     }
@@ -3106,6 +3812,25 @@ extern "C" {
 // 2 a palette-table blend by the factor +88, 3 an alpha-indexed blend, 4 a color-keyed copy
 void __cdecl Image_DrawPart(BYTE* dst, BYTE* img, int* r, int x, int y)
 {
+    if (const auto* f=company_panel::drawing) {
+        if (!img || !(F(BYTE,img,52)&1) || !F(BYTE*,img,72)) return;
+        int sw=(r[2]<F(WORD,img,20) ? r[2]+1 : F(WORD,img,20))-r[0];
+        int sh=(r[3]<F(WORD,img,22) ? r[3]+1 : F(WORD,img,22))-r[1];
+        int skip=0;
+        if (f->y(y)<0) skip=(int)((-f->y(y)*768+f->height-1)/f->height);
+        if (f->y(y+sh)>F(WORD,dst,2))
+            sh=MulDiv(F(WORD,dst,2)+f->viewportTop,768,f->height)+f->origin+216-y;
+        const int right=F(WORD,dst,0);
+        const int skipX=f->x(x)<0 ? (-f->x(x)*768+f->height-1)/f->height : 0;
+        if (f->x(x+sw)>right)
+            sw=f->fieldWidth+MulDiv(right-f->fieldWidth,768,f->height)-x;
+        if (sw<=skipX || sh<=skip) return;
+        int dx=f->x(x+skipX),dy=f->y(y+skip);
+        DrawPanelArt(r[0]+skipX,r[1]+skip,dx+F(int,dst,100),dy+F(int,dst,104),
+                           sw-skipX,sh-skip,img,f->x(x+sw)-dx,f->y(y+sh)-dy,f->textHeight);
+        return;
+    }
+
     BYTE* pal = (BYTE*)Window_RootSurface(dst, 0);
     if (!(F(BYTE, img, 52) & 1))
         return;
@@ -3625,7 +4350,19 @@ extern "C" {
 
 // [FUN_5b6f90] fills rectangle r of surface s with color (a palette index unless raw), clipped: blended by
 // +88 in mode 2 (+80), else a Direct3D clear on a hardware surface (+116 = 1) or filled row by row
+void __cdecl Surface_FillRectPixels(BYTE* s,const int* r,DWORD color,int raw);
 void __cdecl Surface_FillRect(BYTE* s, const int* r, DWORD color, int raw)
+{
+    int scaled[4];
+    if (const auto* f=company_panel::drawing) {
+        scaled[0]=f->x(r[0]); scaled[1]=f->y(r[1]);
+        scaled[2]=f->x(r[2]+1)-1; scaled[3]=f->y(r[3]+1)-1;
+        r=scaled;
+    }
+    Surface_FillRectPixels(s,r,color,raw);
+}
+
+void __cdecl Surface_FillRectPixels(BYTE* s,const int* r,DWORD color,int raw)
 {
     BYTE* pal = (BYTE*)Window_RootSurface(s, 0);
     int x0 = r[0], y0 = r[1], x1 = r[2], y1 = r[3];
@@ -3726,8 +4463,27 @@ extern "C" {
 // [FUN_5b8980] draws image img at (x, y) on surface s: blitted from its surface (+36) on a hardware surface,
 // else its RLE rows (+16: a byte n | 0x80 skips n pixels, n copies the next n) clipped and written by the
 // surface mode (+80: 2 blended by +88, 4 and 3 special blends, 16-bit and z-tested variants with flags)
+BYTE* PanelArtSource(const char*,int,int,int,int*,BYTE*);
+void __cdecl Pager_DrawScaledImage(BYTE* s, int x, int y, BYTE* img, float scale)
+{
+    if (!img || !F(BYTE*,img,36) || !(F(BYTE,img,28) & 1)) return;
+    int src[4] = {0,0,F(WORD,img,4),F(WORD,img,6)};
+    int dst[4] = {x,y,x+int(src[2]*scale+.5f),y+int(src[3]*scale+.5f)};
+    const auto* panel=company_panel::drawing;
+    const int artHeight=panel ? panel->textHeight : int(scale*768+.5f);
+    BYTE* source=PanelArtSource(F(char*,img,0),src[2],src[3],artHeight,src,F(BYTE*,img,36));
+    DWORD fx[25] = {100};
+    fx[2] = 0xcc0020;
+    if (int hr = Com((BYTE*)g_q150_7208fc,20,dst,source,src,0x1008000,fx))
+        Sys_Log(Dd_ErrorText(hr,(const char*)s_gd67f104),0);
+}
+
 void __cdecl Gfx_DrawImage(BYTE* s, int x, int y, BYTE* img, int flags)
 {
+    if (const auto* f=company_panel::drawing) {
+        Pager_DrawScaledImage(s,f->x(x)+F(int,s,100),f->y(y)+F(int,s,104),img,f->height/768.f);
+        return;
+    }
     BYTE* pal = (BYTE*)Window_RootSurface(s, 0);
     bool z = (g_702e8c & 0x4000) && flags > 0;
     if (!img || !(F(BYTE, img, 28) & 1))
@@ -4336,23 +5092,27 @@ int __fastcall Clip_ByPlane(BYTE* s, void*, int flags, int n, int* which, const 
 
 // === pushing a light (FUN_5ad180)
 
-struct Rl_Light {                  // D3DLIGHT7
-    int   type;
-    float diffuse[4], specular[4], ambient[4], pos[3], dir[3];
-    float range, falloff, att0, att1, att2, theta, phi;
-};
-extern "C" void __cdecl Shell_AddLight(Rl_Light l, BYTE* r, const BYTE* light);
+extern "C" void __cdecl Shell_AddLight(SceneDeviceLight l, BYTE* r, const BYTE* light);
 KING_VAR(double, g_rl64b7c0, 64b7c0)
 
 extern "C" {
 
-// [FUN_5ad180] pushes light l (+0 kind, +4 position, +16 direction, +28.. attenuation, +40 intensity, +44/+48 cone,
-// +52 colour) of up to 20 into renderer s, in the current frame (+5216, +8236): with a device it goes to the shell
-// as a D3D light (kind 1 directional, 2 point, 3 spot), then is kept at +6224 and as the last at +7824
-void __fastcall Renderer_PushLight(BYTE* s, void*, const BYTE* l)
+// [FUN_5ad180] Transform the scene light into world coordinates. Keep the
+// current light at +7824 for callers that read it through the original layout.
+static float DeviceLightRange(const BYTE* light)
 {
-    if (F(int, s, 8240) >= 20)
-        return;
+    return (float)(g_rl64b7c0 / x87_sqrt(F(float, light, 36)));
+}
+
+bool __fastcall Renderer_TryPushLight(BYTE* s, void*, const BYTE* l)
+{
+    const int n = F(int, s, 8240);
+    const bool hardware = g_q150_720908 && hardwareLightManager;
+    if (n >= (hardware ? hardwareCandidates : inlineSceneLights) ||
+        (hardware && hardwareLightManager[1] >= hardwareCandidates))
+        return false;
+    if (s == rendererWithReplaceableLight)
+        rendererWithReplaceableLight = nullptr;
     const float* m = (const float*)(s + 5216 + F(int, s, 8236) * 48);
     const float* lp = (const float*)(l + 4);
     const float* ld = (const float*)(l + 16);
@@ -4364,7 +5124,7 @@ void __fastcall Renderer_PushLight(BYTE* s, void*, const BYTE* l)
     d[1] = (float)((double)m[4] * ld[1] + (double)m[1] * ld[0] + (double)m[7] * ld[2]);
     d[2] = (float)((double)m[5] * ld[1] + (double)m[2] * ld[0] + (double)m[8] * ld[2]);
     if (g_q150_720908) {
-        Rl_Light x;
+        SceneDeviceLight x;
         memset(&x, 0, sizeof x);
         float k = F(float, l, 40);
         float c[3] = {(float)(F(float, l, 52) * (double)k), (float)(F(float, l, 56) * (double)k),
@@ -4388,24 +5148,67 @@ void __fastcall Renderer_PushLight(BYTE* s, void*, const BYTE* l)
             break;
         case 2:
             x.type = 1;
-            x.range = (float)(g_rl64b7c0 / x87_sqrt(F(float, l, 36)));
+            x.range = DeviceLightRange(l);
             break;
         case 3:
             x.type = 2;
-            x.range = (float)(g_rl64b7c0 / x87_sqrt(F(float, l, 36)));
+            x.range = DeviceLightRange(l);
             break;
         }
         Shell_AddLight(x, s, l);
     }
-    int n = F(int, s, 8240);
-    Light_Copy((DWORD*)(s + 6224 + n * 80), 0, (const DWORD*)l);
-    Light_Copy((DWORD*)(s + 7824), 0, (const DWORD*)l);
-    n = F(int, s, 8240);
-    memcpy(s + 6228 + n * 80, p, 12);
-    memcpy(s + 7828, p, 12);
-    memcpy(s + (n + 78) * 80, d, 12);
-    memcpy(s + 7840, d, 12);
+    if (n >= inlineSceneLights) {
+        auto& extra = extraSceneLights[s];
+        if (extra.size() == unsigned(n - inlineSceneLights)) {
+            extra.emplace_back();
+            Light_Init((BYTE*)&extra.back(), nullptr);
+        }
+    }
+    BYTE* record = SceneLightAt(s, n);
+    Light_Copy((DWORD*)record, 0, (const DWORD*)l);
+    memcpy(record + 4, p, sizeof p);
+    memcpy(record + 16, d, sizeof d);
+    Light_Copy((DWORD*)(s + 7824), 0, (const DWORD*)record);
     F(int, s, 8240) = n + 1;
+    return true;
+}
+
+void __fastcall Renderer_PushLight(BYTE* s, void*, const BYTE* l)
+{
+    Renderer_TryPushLight(s, nullptr, l);
+}
+
+bool __cdecl Renderer_PushGlobalLight(BYTE* renderer, const BYTE* source, bool playerProjector)
+{
+    // Keep all candidates when the projector is absent. When it arrives
+    // late, only the most recently submitted lower-priority global may yield.
+    if (playerProjector && g_q150_720908 && renderer != rendererWithPlayerProjector
+        && renderer == rendererWithReplaceableLight && F(int, renderer, 8240) == hardwareCandidates
+        && replaceableLightPriority < F(int, source, 72))
+        Render_PopLight(renderer, nullptr, 0);
+    const bool pushed = Renderer_TryPushLight(renderer, nullptr, source);
+    if (pushed && playerProjector) {
+        rendererWithPlayerProjector = renderer;
+        playerProjectorDepth = F(int, renderer, 8240);
+        if (experimentalNightLighting && F(int,source,0)==3 && F(float,source,36)>0)
+            playerLampRange = DeviceLightRange(source);
+        else
+            playerLampRange = headlamp_surface::roadSamplingDistance;
+        const float* m = (const float*)(renderer + 5216 + 48*F(int,renderer,8236));
+        const float* p = (const float*)(source+4);
+        for (int k=0; k<3; ++k)
+            playerLampFrame[k] = m[k]*p[0]+m[3+k]*p[1]+m[6+k]*p[2]+m[9+k];
+        const float* dir = (const float*)(source+16);
+        float dx = m[0]*dir[0]+m[3]*dir[1]+m[6]*dir[2];
+        float dy = m[1]*dir[0]+m[4]*dir[1]+m[7]*dir[2];
+        float horizontal = sqrtf(dx*dx + dy*dy);
+        playerLampFrame[3] = horizontal > 0 ? dx/horizontal : 0;
+        playerLampFrame[4] = horizontal > 0 ? dy/horizontal : 0;
+    } else if (pushed && F(int, renderer, 8240) == hardwareCandidates) {
+        rendererWithReplaceableLight = renderer;
+        replaceableLightPriority = F(int, source, 72);
+    }
+    return pushed;
 }
 
 } // extern "C"
@@ -4751,7 +5554,7 @@ void __fastcall Material_Select(BYTE* self, void*, BYTE* m, int lit, int c, int 
             Com(g_device, 80, 148, 1);
             Com(g_device, 80, 145, 1);
         }
-        Com(g_device, 64, mat);
+        Renderer_SetMeshMaterial(g_device, mat, lit != 0);
         if (g_702e8c & 4)
             Com(g_device, 80, 28, (F(DWORD, m, 32) & 0x100) ? 0 : 1);
         if (g_702e8c & 0x4000) {
@@ -5799,8 +6602,16 @@ void __fastcall Mesh_Draw(BYTE* s, void*, BYTE* o)
         int type = (o[0] & 128) ? 5 : 6;
         Com(g_device, 80, 136, F(int, s, 8272) ? 1 : 0);
         void* vb = F(void*, o, lit ? 76 : 80);
-        if (vb)
+        if (vb && lit && (MeshLightScope::Supplemental() || (experimentalNightLighting && s == rendererWithPlayerProjector))) {
+            D3DDRAWPRIMITIVESTRIDEDDATA streams = {};
+            // FVF 0x112 is XYZ, normal, and one UV pair.
+            streams.position = {vb, 32};
+            streams.normal = {(BYTE*)vb + 12, 32};
+            streams.textureCoords[0] = {(BYTE*)vb + 24, 32};
+            DrawMeshStreams(s, mat, type, 274, &streams, F(WORD, o, 4));
+        } else if (vb) {
             Com(g_device, 100, type, lit ? 274 : 482, vb, (int)F(WORD, o, 4), 0);
+        }
         if (o[0] & 4)
             Com(g_device, 80, 22, 2);
         if (o[0] & 128)

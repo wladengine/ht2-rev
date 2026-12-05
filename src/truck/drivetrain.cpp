@@ -68,6 +68,85 @@ double Car_Resistance(int type, float speed, float load)                // [FUN_
     return (double)speed * c.airDrag * speed + (v + 1.0f) * rolling;
 }
 
+static double RivalGearForce(int type, int gear, double speed)
+{
+    const CarType& c = g_carTypes[type];
+    float rpm = (float)(speed * c.gearRatio[gear] * c.finalDrive / (TWO_PI * c.wheelRadius));
+    if (!(rpm >= 0 && rpm <= 3.0 * c.torqueRpm)) return 0;
+    float torque = (float)Car_EngineTorque(rpm, c.torqueRpm, c.maxTorque, 1.f);
+    return Car_WheelForce(type, torque, gear);
+}
+
+static bool ValidRivalDrive(const CarType& c, double mass, double speed, double dt)
+{
+    return dt > 0 && mass > 0 && speed >= 0 && speed < 100 && c.wheelRadius > 0 &&
+           c.torqueRpm > 0 && c.maxTorque > 0 && c.gearCount >= 2 && c.gearCount < 15;
+}
+
+static double RivalAdvance(int type, double totalMass, double speed, double grade, double dt,
+                           double request, double pull)
+{
+    double acceleration = (pull - Car_Resistance(type, (float)speed, (float)totalMass)) / totalMass - 9.81 * grade;
+    double reachable = speed + acceleration * dt;
+    if (reachable < 0)
+        reachable = 0;
+    double limit = reachable * dt;
+    return request < limit ? request : limit;
+}
+
+// Upper acceleration envelope used by the original optional drivetrain.
+double Car_RivalRoadStep(int type, double mass, double speed, double grade, double dt, double request)
+{
+    if (!ValidRivalDrive(g_carTypes[type], mass, speed, dt)) return request;
+    double pull = 0;
+    for (int gear = 2; gear <= g_carTypes[type].gearCount; ++gear) {
+        double force = RivalGearForce(type,gear,speed);
+        if (force > pull) pull = force;
+    }
+    return RivalAdvance(type,mass,speed,grade,dt,request,pull);
+}
+
+// The driver can request one adjacent ratio and coasts with the clutch
+// open for the half-second manual shift used by the cab.
+double Car_RivalManualStep(int type, double mass, double speed, double grade, double dt,
+                           double request, RivalShift& shift, bool newTick)
+{
+    const int top = g_carTypes[type].gearCount;
+    if (!ValidRivalDrive(g_carTypes[type],mass,speed,dt)) return request;
+    if (shift.gear < 2 || shift.gear > top) {
+        shift.gear = 2;
+        for (int g=3; g<=top; ++g)
+            if (RivalGearForce(type,g,speed)>RivalGearForce(type,shift.gear,speed)) shift.gear=g;
+        shift.remaining = 0;
+    }
+    if (newTick && shift.remaining <= 0) {
+        // The wheels slow down during the shift on an ascent. Check the
+        // neighbouring ratio at clutch engagement to avoid hunting between
+        // two ratios while neither gets a powered tick.
+        const double shiftTime = .5;
+        const double coastSpeed = RivalAdvance(type, mass, speed, grade, shiftTime, 1000., 0.) / shiftTime;
+        const double threshold = 1.08 * RivalGearForce(type, shift.gear, speed);
+        const double engagementForce = RivalGearForce(type, shift.gear, coastSpeed);
+        auto worthwhile = [&](int gear) {
+            return RivalGearForce(type, gear, speed) > threshold &&
+                   RivalGearForce(type, gear, coastSpeed) > engagementForce;
+        };
+        if (shift.gear < top && worthwhile(shift.gear + 1)) {
+            ++shift.gear;
+            shift.remaining = shiftTime;
+        } else if (shift.gear > 2 && worthwhile(shift.gear - 1)) {
+            --shift.gear;
+            shift.remaining = shiftTime;
+        }
+    }
+    if (newTick) {
+        const double coast = shift.remaining < dt ? shift.remaining : dt;
+        shift.remaining -= coast;
+        shift.engaged = 1.0 - coast/dt;
+    }
+    return RivalAdvance(type,mass,speed,grade,dt,request,shift.engaged*RivalGearForce(type,shift.gear,speed));
+}
+
 // Raises the engine speed from half to three times torqueRpm in tenths of
 // it while the wheel force still beats the resistance; returns the highest
 // speed reached and in *rpm the engine speed where it stopped (0 below 0.6

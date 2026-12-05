@@ -41,3 +41,16 @@ __pycache__/
 /sessions/
 /captures/
 /dumps/
+
+*.mp4
+*.mkv
+*.glb
+*.ttf
+*.otf
+*.res
+*.pl1
+*.txr
+*.b3d
+*.ppm
+*.webp
+*.tga

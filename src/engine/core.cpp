@@ -352,6 +352,20 @@ void __cdecl Pool7200c0_Init()
     Pool_Init((BYTE*)g_pool7200c0, 0, 24, 500);
 }
 
+// Each wheel fountain posts a recurring visual task in the same pool as
+// collisions and explosions. Leave one eighth available for other events.
+bool __cdecl EventPool_AllowsWheelFountain()
+{
+    BYTE* pool = (BYTE*)g_pool7200c0;
+    const unsigned capacity = F(unsigned, pool, 4);
+    const BYTE* used = F(BYTE*, pool, 12);
+    unsigned freeSlots = 0;
+    for (unsigned i = 0; i < capacity; ++i)
+        if (!used[i] && ++freeSlots > capacity / 8)
+            return true;
+    return false;
+}
+
 // [FUN_5d3070]
 int __cdecl Pool7200c0_Free(void* p)
 {

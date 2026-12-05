@@ -7,7 +7,14 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include <string.h>
 #include "car.h"
+#include "traffic_signal.h"
+#include "../common/headlamp_optics.h"
+extern "C" double __cdecl Ai_Clock();
+#include "../portable/cargo_load.h"
+#include "../portable/saddle_load.h"
 #include "vecmath.h"
+#include <stdio.h>
+#include <vector>
 
 #define F(type, p, off) (*(type*)((BYTE*)(p) + (off)))
 
@@ -1253,9 +1260,70 @@ KING_VAR(float, g_quarterPi674408, 674408)
 KING_VAR(double, g_64f4c8, 64f4c8)            // 1/127
 
 // the mode of the vehicle: 1 a passenger in it, 2 ...
+// A rigid vehicle leaving the wheel solver can be below the road spline on
+// a cambered shoulder. Carry the last wheel pose into the road frame.
+extern "C" Matrix* __fastcall SceneObj_Matrix1(BYTE* self, void*, Matrix* out);
+struct RoadReturn {
+    BYTE* car;
+    Matrix body;
+    Vec3 velocity;
+    double start;
+    double forwardSpeed;
+    double requestedSpeed;
+};
+// Only vehicles currently rejoining the road are present.
+static std::vector<RoadReturn> roadReturns;
+
+static void EndRoadReturn(BYTE* car)
+{
+    for (auto it = roadReturns.begin(); it != roadReturns.end(); ++it) {
+        if (it->car == car) {
+            roadReturns.erase(it);
+            return;
+        }
+    }
+}
+
+extern "C" void __cdecl Traffic_BeginRoadReturn(BYTE* car)
+{
+    Matrix world;
+    const Matrix* body = (const Matrix*)SceneObj_Matrix1(car + 16, nullptr, &world);
+    EndRoadReturn(car);
+    const Vec3 velocity = F(Vec3, car, 432);
+    const double speed = (double)velocity.x * body->m[3] + (double)velocity.y * body->m[4] +
+                         (double)velocity.z * body->m[5];
+    roadReturns.push_back(RoadReturn{car, *body, velocity, Ai_Clock(), speed > 0 ? speed : 0, 0});
+}
+
+// A road controller may request cruising speed on its very first tick.
+// Continue accelerating from the outgoing wheel speed. Spacing and yield
+// rules may still request a smaller displacement immediately.
+static constexpr double returnAcceleration = 2.5;
+extern "C" double __cdecl Traffic_ResumeStep(BYTE* player, double step, double dt)
+{
+    for (RoadReturn& from : roadReturns) {
+        if (F(BYTE*, from.car, 20636) != player)
+            continue;
+        const double elapsed = Ai_Clock() - from.start;
+        if (elapsed < 0)
+            return step;
+        from.requestedSpeed = step / dt;
+        const double limit = (from.forwardSpeed + returnAcceleration * (elapsed + 0.5 * dt)) * dt;
+        return limit < step ? limit : step;
+    }
+    return step;
+}
+
 // [FUN_54ca60] Transition vehicle mode and initialize or clear body state as required.
 extern "C" void __fastcall Car_SetInMode(BYTE* self, void*, int mode)
 {
+    if (mode != 2 && F(int, self, 10924) == 2) {
+        BYTE* driver = F(BYTE*, self, 20636);
+        if (driver && driver != g_68b990)
+            traffic_signal::Cancel(driver);
+    }
+    if (mode != 2 && !roadReturns.empty())
+        EndRoadReturn(self);
     if (F(int, self, 10924) == 1 && mode != 1)
         Body_ClearPhysicsMode(F(BYTE*, self, 21600), 0);
     if (mode == 1) {
@@ -3162,6 +3230,82 @@ extern "C" void FUN_557090(); KING_ALIAS("_FUN_557090", "@Car_WorkingOrder@4")
 extern "C" void __cdecl Fx_CarShadows(BYTE* car, BYTE* sh1, BYTE* sh2, int mode);
 extern "C" int __fastcall SceneNode5f9d20_Draw(BYTE* s, void*, void* a1, BYTE* m, BYTE* a3, BYTE* b);
 KING_VAR(AsmLabel, g_q236_6d217c, 6d217c)
+// Vehicle models share the lamp node. Its owner is known during the part traversal.
+extern "C" float Car_ProjectorGain(const BYTE* car)
+{
+    return g_carTypes[F(int, car, 10420)].m_0 >= 4000.0f ? 1.30f : 1.05f;
+}
+extern "C" FILE* PlaytestTrace();
+extern bool experimentalNightLighting;
+extern "C" bool __cdecl Renderer_PushGlobalLight(BYTE*, const BYTE*, bool);
+KING_VAR(float, headlightDetail, 696040)
+struct HeadlampTraversal {
+    BYTE* car;
+    BYTE* host;
+    int mode;
+    bool player;
+};
+static HeadlampTraversal headlamps;
+
+// Some damage branches contain additional copies of the original white point
+// lamps. The model lookup only finds the first lamp of each name.
+bool Car_ReplacesAuthoredHeadlamp(const BYTE* node)
+{
+    if (!headlamps.car || F(int, node, 56) != 2)
+        return false;
+    const char* name = F(const char*, node, 12);
+    return name && (!strcmp(name, "lamp") || !strcmp(name, "lamp1"));
+}
+
+// Both submissions use a model-owned fade record, which stays alive after traversal.
+// The renderer snapshots each pose and cone during submission, including on single-node models.
+extern bool xenonHeadlamps;
+extern float playerDippedHalogenGain;
+static const BYTE* submittingHeadlamp;
+int SubmittedHeadlampMode(const BYTE* source, bool& player)
+{
+    player = source && source == submittingHeadlamp && headlamps.player;
+    return source == submittingHeadlamp && source ? headlamps.mode : 0;
+}
+
+extern "C" void Car_SubmitHeadlamps(BYTE* renderer, BYTE* part)
+{
+    if (!headlamps.host || part != headlamps.car + 272)
+        return;
+    BYTE* node = headlamps.host;
+    BYTE* car = headlamps.car;
+    const BYTE* damage = F(BYTE*, car, 9536);
+    const BYTE* lamps = (BYTE*)g_697f9c + 2416 * F(int, car, 10420);
+    const bool high = headlamps.mode == 2;
+    for (int side = 0; side < 2; ++side) {
+        if (F(int, damage, side ? 44 : 64))
+            continue;
+        F(Vec3, node, 60) = F(Vec3, lamps, side ? 84 : 72);
+        // Cab coordinates, +Y forward and +Z up. Pitch follows the vehicle on grades.
+        F(Vec3, node, 72) = high ? Vec3{0.f, .99939f, -.03490f} : Vec3{0.f, .99619f, -.08716f};
+        F(int, node, 56) = 3;
+        F(float, node, 84) = 1.f;
+        F(float, node, 88) = 0.f;
+        F(float, node, 92) = high ? headlamp_optics::mainQuadratic : headlamp_optics::dippedQuadratic;
+        F(float, node, 96) = (high ? headlamp_optics::mainGain : headlamp_optics::dippedGain) * Car_ProjectorGain(car);
+        if (headlamps.player && !high && !xenonHeadlamps)
+            F(float, node, 96) *= playerDippedHalogenGain;
+        F(float, node, 100) = high ? .14f : .20f;
+        F(float, node, 104) = high ? .14f : .22f;
+        F(float, node, 108) = 1.f;
+        F(float, node, 112) = xenonHeadlamps ? .98f : .90f;
+        F(float, node, 116) = xenonHeadlamps ? .95f : .75f;
+        F(int, node, 128) = headlamps.player ? 150 : 140;
+        submittingHeadlamp = node + 56;
+        Renderer_PushGlobalLight(renderer, submittingHeadlamp, headlamps.player);
+        submittingHeadlamp = nullptr;
+    }
+}
+static const BYTE* playerRoadProjector;
+extern "C" bool __cdecl Car_IsPlayerRoadProjector(const BYTE* source)
+{
+    return source == playerRoadProjector;
+}
 // [FUN_546b60] draws the car part s (the car at s - 272): its two lamps of the model record (6d2510 +8, +12) lit
 // while +20652 is set and 557090 is above 64ca78 (else +20652 is cleared), the parent hook (s - 256, method 232),
 // the light pair of 6d217c (+20648 its strength, none while the car's +9264 shows a lit lamp), the switch +20228 on
@@ -3178,7 +3322,31 @@ extern "C" void __fastcall CarPart_Draw(BYTE* s, void*, int a, int b, int c, int
     CallVirt(s - 256, 232);
     int k = F(int, s, 20648);
     int l1 = Car_ModelField(s, (BYTE*)g_q236_6d217c + 8), l2 = Car_ModelField(s, (BYTE*)g_q236_6d217c + 12);
-    if (l1 || l2) {
+    if (g_game && s - 272 == F(BYTE*, g_game, 616)) {
+        if (FILE* f = PlaytestTrace()) {
+            static DWORD previous;
+            DWORD now = GetTickCount();
+            if (now - previous >= 33) {
+                previous = now;
+                const float* m = (const float*)(s - 272 + 516);
+                fprintf(f,"player,%lu,,%.7g,%.7g,%.7g,%.7g,%.7g,%d\n",now,m[9],m[10],m[11],m[3],m[4],k);
+            }
+        }
+    }
+    const HeadlampTraversal previousHeadlamps = headlamps;
+    headlamps = {};
+    if (experimentalNightLighting && (l1 || l2)) {
+        headlamps.car = s - 272;
+        BYTE* host = (BYTE*)(l1 ? l1 : l2);
+        const bool player = g_game && s - 272 == F(BYTE*, g_game, 616);
+        if (l1) ((BYTE*)l1)[40] |= 1;
+        if (l2) ((BYTE*)l2)[40] |= 1;
+        BYTE* damage = F(BYTE*, s, 9264);
+        if ((k == 1 || k == 2) && (player || headlightDetail >= .5f) && damage &&
+            !F(int, damage, 24) && !(F(int, damage, 44) && F(int, damage, 64))) {
+            headlamps = {s - 272, host, k, player};
+        }
+    } else if (l1 || l2) {
         int st = 0;
         if (k) {
             BYTE* e = F(BYTE*, s, 9264);
@@ -3188,7 +3356,12 @@ extern "C" void __fastcall CarPart_Draw(BYTE* s, void*, int a, int b, int c, int
         Fx_CarShadows(s - 272, (BYTE*)l1, (BYTE*)l2, st);
     }
     Switch_Select((BYTE*)(F(int, s, 20228)), (F(int, s, 20648) || F(int, s, 20644)) ? 1 : 0);
+    const BYTE* previous = playerRoadProjector;
+    playerRoadProjector = k && l1 && g_game && s - 272 == F(BYTE*, g_game, 616)
+                        ? (BYTE*)l1 + 56 : nullptr;
     SceneNode5f9d20_Draw(s, 0, (void*)a, (BYTE*)b, (BYTE*)c, (BYTE*)d);
+    playerRoadProjector = previous;
+    headlamps = previousHeadlamps;
 }
 
 // ---------------------------------------------------------------------------
@@ -3605,6 +3778,7 @@ extern "C" {
 // their cab (+21600) and the use count of their model; then the two records +21872 / +21876 and the bases
 void __fastcall Vehicle_Destruct(BYTE* s)
 {
+    EndRoadReturn(s);
     F(void*, s, 0) = g_vd64f654;
     F(void*, s, 272) = g_vd64f51c;
     F(void*, s, 392) = g_vd64f518;
@@ -4555,6 +4729,47 @@ KING_VAR(BYTE, g_fl6796b0, 6796b0)
 
 extern "C" {
 
+extern "C" bool __cdecl Ai_UsesRoadTraffic(BYTE* player);
+
+static float FollowPlaneDistanceSquared(const float* m, const float* p, float& qx, float& qy)
+{
+    // The 8.1 trigger is an ellipse in the neighbour's frame.
+    qx = (float)((double)m[3] * p[1] + (double)m[6] * p[2] + (double)m[0] * p[0] + m[9]);
+    qy = (float)((double)m[4] * p[1] + (double)m[7] * p[2] + (double)m[1] * p[0] + m[10]);
+    return (float)((double)qx * qx + qx * (double)qx + (double)qy * qy);
+}
+
+extern "C" bool __cdecl Traffic_PlayerInPath(BYTE* car, BYTE* playerCar);
+
+// A nearer parked or road-following object can take slot zero even while
+// the player's body remains inside the detailed wheel simulation range.
+static bool Traffic_ClosePlayerNeighbour(BYTE* car, const float* position)
+{
+    if (!g_game || !F(BYTE*, car, 3528))
+        return false;
+    BYTE* driver = F(BYTE*, car, 20636);
+    BYTE* playerCar = F(BYTE*, g_game, 616);
+    if (!playerCar || car == playerCar || !driver || driver == g_68b990 ||
+        !Ai_UsesRoadTraffic(driver) || F(BYTE, driver, 496))
+        return false;
+    BYTE* playerItem = playerCar + 16;
+    if (!F(int, playerItem, 1204))
+        return false;
+    for (int i = 1; i < 6; ++i) {
+        BYTE* neighbour = F(BYTE*, car, 3524 + 4 * i);
+        if (!neighbour)
+            break;
+        if (neighbour == playerItem) {
+            Matrix frame;
+            const float* m = SceneObj_Matrix2(neighbour, 0, &frame)->m;
+            float qx, qy;
+            return FollowPlaneDistanceSquared(m, position, qx, qy) < g_fl64f730 &&
+                   Traffic_PlayerInPath(car, playerCar);
+        }
+    }
+    return false;
+}
+
 // [FUN_548ec0] car s behind its leader (+3524): its body (+21600) drives itself (mode 3) when close behind it
 // (or, in the cab, the body has a contact) or the race is on (+15448), else mode 1; it stops (+3992 = 3) when it
 // catches up with a leader without a driver (+1204), or one that is driven when close
@@ -4569,10 +4784,9 @@ void __fastcall Car_FollowLeader(BYTE* s)
     BYTE tmp[48];
     const float* m = (const float*)SceneObj_Matrix2(l, 0, (Matrix*)tmp);
     const float* p = (const float*)(s + 552);
-    float qx = (float)((double)m[3] * p[1] + (double)m[6] * p[2] + (double)m[0] * p[0] + m[9]);
-    float qy = (float)((double)m[4] * p[1] + (double)m[7] * p[2] + (double)m[1] * p[0] + m[10]);
+    float qx, qy;
+    const float d2 = FollowPlaneDistanceSquared(m, p, qx, qy);
     double qz = (double)m[5] * p[1] + (double)m[8] * p[2] + (double)m[2] * p[0] + m[11];
-    float d2 = (float)((double)qx * qx + qx * (double)qx + (double)qy * qy);
     int hit = 0;
     if (F(int, c, 9784) == 3 && (double)qy * qy + (double)qx * qx + qz * qz < g_fl64f738)
         for (int i = 0; i < F(int, c, 13120); i++) {
@@ -4582,6 +4796,8 @@ void __fastcall Car_FollowLeader(BYTE* s)
         }
     int mode = 1;
     if (F(BYTE*, s, 3524) && F(int, F(BYTE*, s, 3524), 1204) && d2 < g_fl64f730 || hit || F(int, c, 15448))
+        mode = 3;
+    if (mode == 1 && Traffic_ClosePlayerNeighbour(s, p))
         mode = 3;
     Body_SetControlMode(c, 0, mode, F(int, s, 816), (int)(s + 516), (Vec3*)(s + 432), (int)(s + 444));
     l = F(BYTE*, s, 3524);
@@ -6837,6 +7053,7 @@ int __fastcall Car_Draw(BYTE* s, void*, int a, BYTE* ctx)
     else
         Switch_Select(F(BYTE*, C, 1068), 0);
     int ret = Item_DrawBody(s, 0, a, ctx);
+    traffic_signal::Draw(F(BYTE*, s, 20364), s - 272, ctx, Ai_Clock());
     float M[12];
     BYTE* W = F(BYTE*, g_6ef1fc, 464);
     if (g_cd696be4 == 3)
@@ -8470,58 +8687,13 @@ void __fastcall Cab_ViewSway(BYTE* s, void*)
 
 } // extern "C"
 
-// === sharing out two demands by their limits (FUN_556780)
-
-KING_VAR(float, g_sd64c264, 64c264)
-KING_VAR(float, g_sd64c250, 64c250)
-
+// [FUN_556780] Allocate an order against the vehicle's volume and mass capacities.
 extern "C" {
-
-// [FUN_556780] limiter s (+16, +20 the two limits, +28 the second's floor) takes what it can of demands *a and *b
-// in one ratio: the taken parts (+36, +24, the floor topped up by +32) leave them; 0 when either is empty, else
-// 1 / 2 by which limit bound it (0 neither)
-int __fastcall Limit_Share(BYTE* s, void*, float* a, float* b)
+int __fastcall Limit_Share(BYTE* s, void*, float* volume, float* mass)
 {
-    if (!(*a > g_sd64c264) || !(*b > g_sd64c264))
-    {
-        F(int, s, 36) = 0;
-        F(int, s, 24) = 0;
-        F(float, s, 32) = F(float, s, 28);
-        return 0;
-    }
-    double bv = *b;
-    F(int, s, 32) = 0;
-    if (bv < F(float, s, 28))
-        F(float, s, 32) = (float)((double)F(float, s, 28) - bv);
-    double B = bv + F(float, s, 32);
-    float r1 = (float)(F(float, s, 20) / (double)*a);
-    float r2 = (float)(F(float, s, 16) / B);
-    double k = g_sd64c250;
-    int which = 0;
-    if (r1 < g_sd64c250 || r2 < g_sd64c250)
-    {
-        if (r1 < r2)
-        {
-            k = r1;
-            which = 1;
-        }
-        else
-        {
-            k = r2;
-            which = 2;
-        }
-    }
-    F(float, s, 36) = (float)(k * *a);
-    double t = k * B - F(float, s, 32);
-    F(float, s, 24) = (float)t;
-    if (F(float, s, 36) > F(float, s, 20))
-        F(float, s, 36) = F(float, s, 20);
-    if (t > F(float, s, 16))
-        F(float, s, 24) = F(float, s, 16);
-    *a = (float)((double)*a - F(float, s, 36));
-    *b = (float)((double)*b - F(float, s, 24));
-    F(int, s, 40) = 0;
-    return which;
+    const ht2::physics::HoldCapacity capacity = {F(float, s, 16), F(float, s, 20), F(float, s, 28)};
+    return ht2::physics::loadCargo(capacity, *volume, *mass, F(float, s, 36), F(float, s, 24),
+                                   F(float, s, 32), F(int, s, 40));
 }
 
 } // extern "C"
@@ -8635,7 +8807,71 @@ static void Vs_Integrate(BYTE* s, float dt, Matrix* m)
     *m = *Matrix_Multiply(&m2, &m1, &tr);
 }
 
+// The road pose is at the model's centre. The moving body uses its own
+// origin, offset by the centre measured in Car_Centre.
+static Matrix RoadBodyFrame(const Matrix& anchor, const Vec3& centre)
+{
+    double nx = -(double)centre.x, ny = -(double)centre.y, nz = -(double)centre.z;
+    const float* A = anchor.m;
+    Matrix body = anchor;
+    body.m[9] = (float)(nz * A[6] + ny * A[3] + nx * A[0] + A[9]);
+    body.m[10] = (float)(nz * A[7] + ny * A[4] + nx * A[1] + A[10]);
+    body.m[11] = (float)(nz * A[8] + ny * A[5] + nx * A[2] + A[11]);
+    return body;
+}
+
+// Blend the previous solver trajectory into the new road trajectory over
+// half a second. Smoothstep has zero slope at both endpoints. The road
+// coordinates themselves continue to advance at their original rate.
+static void SettleRoadReturn(BYTE* car, float dt, Matrix& road)
+{
+    auto it = roadReturns.begin();
+    while (it != roadReturns.end() && it->car != car)
+        ++it;
+    if (it == roadReturns.end())
+        return;
+    const RoadReturn& from = *it;
+    double elapsed = Ai_Clock() - from.start + dt;
+    constexpr double duration = 0.50;
+    if (elapsed < 0 || (elapsed >= duration && from.forwardSpeed + returnAcceleration * elapsed >= from.requestedSpeed)) {
+        roadReturns.erase(it);
+        return;
+    }
+    if (elapsed >= duration)
+        return;
+    const double t = elapsed / duration;
+    const double mix = t*t*(3.0-2.0*t);
+    for (int j = 0; j < 3; ++j) {
+        double next = from.body.m[9+j] + elapsed * F(float, &from.velocity, 4*j);
+        road.m[9+j] = (float)(next + mix * (road.m[9+j] - next));
+    }
+    // A road-facing upright vehicle can also change pitch or bank at the
+    // boundary. Rebuild an orthogonal frame from its heading and up vector.
+    const Vec3& oldForward = F(Vec3, from.body.m, 12);
+    const Vec3& oldUp = F(Vec3, from.body.m, 24);
+    Vec3& forward = F(Vec3, road.m, 12);
+    Vec3& up = F(Vec3, road.m, 24);
+    if (Vec3_Dot(&oldForward, &forward) > .5 && Vec3_Dot(&oldUp, &up) > .5) {
+        for (int j = 3; j < 9; ++j)
+            road.m[j] = (float)(from.body.m[j] + mix * (road.m[j] - from.body.m[j]));
+        forward.Normalize();
+        Vec3& right = F(Vec3, road.m, 0);
+        Vec3_Cross(&right, &forward, &up);
+        right.Normalize();
+        Vec3_Cross(&up, &right, &forward);
+    }
+}
+
 extern "C" {
+
+void __cdecl Car_PlaceAtRoadCentre(BYTE* car, const Matrix* anchor)
+{
+    if (F(int, car, 10924) != 2)
+        return;
+    Matrix body = RoadBodyFrame(*anchor, F(Vec3, car, 21040));
+    Car_Place(car, 0, F(BYTE*, car, 816), (const BYTE*)&body);
+    F(Matrix, car, 20640) = *anchor;
+}
 
 // [$L_54a380] vehicle s's frame step by its mode (+10908): 0 a free flying frame, 5 riding the helicopter
 // (+21588), 2 and 3 the network frames (+20624..), 1 and 4 the physics body (+21584) with its readings copied out
@@ -8690,12 +8926,8 @@ void __fastcall Vehicle_FrameStep(BYTE* s, void*)
         for (int k = 0; k < F(int, s, 10408); k++)
             F(float, s, 20724 + 4 * k) = (float)(sum / F(int, s, 10408));
         World_CheckPoint((float*)(s + 20660), (const char*)&g_vs67a280, 10000.0f);
-        double nx = -(double)F(float, s, 21024), ny = -(double)F(float, s, 21028), nz = -(double)F(float, s, 21032);
-        const float* A = (const float*)(s + 20624);
-        Mw = F(Matrix, s, 20624);
-        Mw.m[9] = (float)(nz * A[6] + ny * A[3] + nx * A[0] + A[9]);
-        Mw.m[10] = (float)(nz * A[7] + ny * A[4] + nx * A[1] + A[10]);
-        Mw.m[11] = (float)(nz * A[8] + ny * A[5] + nx * A[2] + A[11]);
+        Mw = RoadBodyFrame(F(Matrix, s, 20624), F(Vec3, s, 21024));
+        SettleRoadReturn(s - 16, dt, Mw);
         World_CheckPoint((float*)(s + 20672), (const char*)&g_vs67a264, 150.0f);
         F(Vec3, s, 416) = F(Vec3, s, 20672);
         F(Vec3, s, 428) = F(Vec3, s, 20696);
@@ -10860,6 +11092,17 @@ static void Lt_Copy(BYTE* to, const BYTE* from)
     memcpy(to, from, 208);
 }
 
+static void Lt_PrepareShadowGeometry(const BYTE* truck, BYTE nodes[][208], Vec3* corners)
+{
+    for (int i = 0; i < 8; ++i) {
+        Node_Init(nodes[i], 0);
+        F(Vec3, nodes[i], 52) = g_ltEye;
+        F(Vec3, nodes[i], 64) = g_ltUp;
+    }
+    for (int i = 0; i < 4; ++i)
+        corners[i] = Lt_MulV(truck + 516, F(const Vec3, truck, 3848 + 12*i), true);
+}
+
 extern "C" {
 
 // [FUN_552940] car s (unless +9616) casts its lamps' shadows: from the four points +3848 onto up to eight shadow
@@ -10872,19 +11115,7 @@ void __fastcall Car_LampShadows(BYTE* s, void*)
     if (F(int, s, 9616))
         return;
     __declspec(align(8)) BYTE nodes[8][208];
-    for (int i = 0; i < 8; i++)
-        Node_Init(nodes[i], 0);
     Vec3 pts[4];
-    memset(pts, 0, sizeof(pts));
-    for (int i = 0; i < 8; i++)
-    {
-        F(Vec3, nodes[i], 52) = g_ltEye;
-        F(Vec3, nodes[i], 64) = g_ltUp;
-        F(int, nodes[i], 108) = 0;
-        F(int, nodes[i], 100) = 0;
-    }
-    for (int i = 0; i < 4; i++)
-        pts[i] = Lt_MulV(s + 516, F(Vec3, s, 3848 + 12 * i), true);
     BYTE* tbl = &g_lt697db8 + 2416 * F(int, s, 10420);
     BYTE* g = g_lt6cec6c;
     BYTE* car = F(BYTE*, s, 21600);
@@ -10894,6 +11125,7 @@ void __fastcall Car_LampShadows(BYTE* s, void*)
         // the lamps cast from their own points
         if ((F(BYTE, s, 20900) & 8) && F(int, s, 9548) != 5 && F(float, s, 548) > g_lt64b6e0)
         {
+            Lt_PrepareShadowGeometry(s, nodes, pts);
             int mask = F(BYTE, s, 10273);
             for (int i = 0; i < 4; i++)
             {
@@ -10912,6 +11144,7 @@ void __fastcall Car_LampShadows(BYTE* s, void*)
     }
     else if (F(int, s, 10924) == 1 && car && (F(BYTE, s, 20900) & 8))
     {
+        Lt_PrepareShadowGeometry(s, nodes, pts);
         BYTE* pl = g_lt6d2078;
         Vec3 dv;
         dv.x = (float)((double)F(float, pl, 1460) - F(float, s, 552));
@@ -13487,7 +13720,7 @@ extern "C" {
 // [FUN_531cc0..$L_531ce8] viewer s attaches vehicle v (+616): its detach hook and flags; with a cab, the cab's
 // type (+104), its head frame (+52) and seat (+100), its view mode, steering and gas settings, the gearbox kind
 // (+9984 by the game mode) and the dashboard; else the vehicle's type; then the cab frames (+472 tilt, +520 / +568
-// head offset, lowered when it would poke through the roof), the world reset, the dash, an optional log line, the
+// head offsets), the world reset, the dash, an optional log line, the
 // view limits (+120 .. +196), the force feedback, the start frame and name, five timers, the cursor and the clocks
 void __fastcall Viewer_AttachVehicle(BYTE* s, void*, BYTE* v)
 {
@@ -13539,10 +13772,10 @@ void __fastcall Viewer_AttachVehicle(BYTE* s, void*, BYTE* v)
     memcpy(m, F(BYTE*, s, 616) + 708, 48);
     float h = (float)((double)m[8] * F(float, s, 564) + (double)m[5] * F(float, s, 560) + (double)m[2] * F(float, s, 556)
                       + m[11] - F(float, F(BYTE*, s, 616), 21048));
+    // Steam 8.1's cabin-camera fix keeps the active eye (+564) at the model height.
+    // Only the second frame (+568, Z at +612) receives the clearance adjustment.
     if (h > g_av64b668)
         F(float, s, 612) = Av_Sink(F(float, s, 612), h);
-    if (h > g_av64b668)
-        F(float, s, 564) = Av_Sink(F(float, s, 564), h);
     WorldObj_Reset(&g_av6f6968, 0);
     g_av69784c = 0;
     Dashboard_BindVehicleInstruments(s, 0, F(BYTE*, s, 616));
@@ -13967,7 +14200,6 @@ void __fastcall Car_SetInertia(BYTE* s, void*)
 
 KING_VAR(BYTE, g_slSpecs, 697f9c)
 KING_VAR(float, g_sl64d990, 64d990)
-KING_VAR(double, g_sl64b670, 64b670)
 KING_VAR(double, g_sl64d6b8, 64d6b8)
 KING_VAR(char, g_slBadWheels, 674648)
 
@@ -13981,19 +14213,16 @@ double __fastcall Trailer_SaddleLoad(BYTE* s, void*, const float* dir)
     float n[3];
     Vec3_Normalized((Vec3*)n, (const Vec3*)dir);
     const float* h = (const float*)(&g_slSpecs + 168 + F(int, s, 2252) * 2416);
-    float hy = (float)((double)F(float, s, 10132) * h[0] + (double)F(float, s, 10144) * h[1]
-                       + (double)F(float, s, 10156) * h[2] + F(float, s, 10168));
+    const float hy = ht2::physics::hitchLongitudinalPosition((const float*)(s + 10128), h);
     int k = F(int, s, 3540);
     if (k == 3)
     {
-        double r = F(float, s, 7360);
-        return r * F(float, s, 9792) * g_sl64d990 / (r - hy);
+        return ht2::physics::singleAxleSaddleLoad(F(float, s, 7360), hy, F(float, s, 9792), g_sl64d990);
     }
     if (k == 5)
     {
-        double a = (double)F(float, s, 7360) + F(float, s, 7384);
-        double b = (double)F(float, s, 7408) + F(float, s, 7408);
-        return g_sl64b670 / (a - b) * a * F(float, s, 9792) * g_sl64d6b8;
+        return ht2::physics::tandemSaddleLoad(F(float, s, 7360), F(float, s, 7384), F(float, s, 7408),
+                                               F(float, s, 9792), g_sl64d6b8);
     }
     char buf[200];
     sprintf(buf, &g_slBadWheels, k - 1, " but not 1 or 3");
@@ -14150,6 +14379,7 @@ BYTE* __fastcall Flasher_Construct(BYTE* s, void*, const float* pos, float k)
 // === a tractor's frame with its trailer hitched (FUN_55d5d0 with its tails $L_55ddd4 .. $L_55ddfe)
 
 extern "C" DWORD __fastcall Hitch_Solve(DWORD ecx_in, DWORD edx_in);
+extern "C" void __cdecl Traffic_UpdateCoupledDriver(BYTE* car);
 extern "C" void __fastcall Tractor_CopyControlsToTrailer(BYTE* self, void*);
 extern "C" void __fastcall Body_UpdateHitch(BYTE* self, void*, int keep);
 extern "C" void Th_Matrix(); KING_ALIAS("_Th_Matrix", "@SceneObj_Matrix1@12")
@@ -14208,7 +14438,7 @@ void __fastcall Tractor_Frame(BYTE* s)
         return;
     }
     F(DWORD, s, 10148) |= 0x20000;
-    Tractor_CopyControlsToTrailer(body, 0);
+
     int ok = 1;
     if (F(int, s, 21868) && !F(int, s, 1204) && F(int, F(BYTE*, s, 21584), 9784) == 1)
     {
@@ -14238,6 +14468,11 @@ void __fastcall Tractor_Frame(BYTE* s)
     }
     Body_SetMode(F(BYTE*, t, 21600), 0, F(int, F(BYTE*, s, 21584), 9784));
     int mode = F(int, F(BYTE*, s, 21584), 9784);
+    // Mode 1 runs the cab through Tractor_PlaceTrailer. In mode 3 the
+    // hitch solver integrates both bodies, so update only the AI controls.
+    if (mode == 3)
+        Traffic_UpdateCoupledDriver(body);
+    Tractor_CopyControlsToTrailer(body, 0);
     if (mode == 1)
         ok = Tractor_PlaceTrailer(body, 0);
     else if (mode == 3)

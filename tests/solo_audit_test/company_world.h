@@ -214,6 +214,56 @@ static bool CheckHiring(bool original) {
     return hires==6 && errors==0;
 }
 
+// Repeat the same hiring tick with an open freight order on either side.
+static bool CheckHiringOrders(bool original) {
+    const auto tick = original ? reinterpret_cast<decltype(&Ai_HireTask)>(0x429930) : Ai_HireTask;
+    const DWORD* rng = original ? reinterpret_cast<const DWORD*>(0x68b9c8) :
+                                 reinterpret_cast<const DWORD*>(KingBss + (0x68b9c8 - 0x68a820));
+    static DWORD referenceRng[hiringSeeds][57];
+    int errors = 0, hires = 0;
+    for (int mask = 0; mask < 4; ++mask) for (unsigned seed = 0; seed < hiringSeeds; ++seed) {
+        World w;
+        w.Init();
+        BYTE orders[driverCount][orderSize] = {};
+        BYTE* founder = w.drivers[0];
+        F(double, founder, wallet) = 1134.;
+        w.deadlines[1][0] = 400.;
+        F(double*, founder, licences+4) = w.deadlines[1] + 1;
+        for (int i = 0; i < driverCount; ++i) {
+            F(int, orders[i], 12) = 3+i;
+            F(double, orders[i], 64) = 1500.+i;
+            BYTE* hold = w.holds[i+1];
+            F(BYTE*, hold, 28) = orders[i];
+            F(BYTE*, hold, 32) = orders[i] + ((mask & (i ? 2 : 1)) ? orderSize : 0);
+            F(BYTE*, hold, 36) = orders[i]+orderSize;
+        }
+        BYTE before[sizeof orders];
+        memcpy(before, orders, sizeof orders);
+        w.Seed(seed);
+        tick();
+        const int selected = staffAfterTick[0][seed]; // Original empty-hold selection.
+        const bool hired = selected >= 0;
+        bool ok = F(BYTE*, founder, staff+4) == w.roster + (hired ? 16 : 0) &&
+                  F(double*, founder, licences+4) == w.deadlines[1] + !hired &&
+                  F(double, founder, wallet) == (hired ? 100. : 1134.) &&
+                  (!hired || F(BYTE*, w.roster, 0) == w.drivers[selected]);
+        for (int i = 0; i < driverCount; ++i) {
+            BYTE* hold = w.holds[i+1];
+            if (F(BYTE*, hold, 28) != orders[i] ||
+                F(BYTE*, hold, 32) != orders[i] + ((mask & (i ? 2 : 1)) ? orderSize : 0) ||
+                F(int,w.drivers[i],100) != 4 ||
+                F(BYTE*,w.drivers[i],boss) != (i == selected ? founder : w.head) ||
+                (i && F(double,w.drivers[i],wallet) != (i == selected ? 1034. : 0.))) ok = false;
+        }
+        if (original && !mask) memcpy(referenceRng[seed], rng, sizeof referenceRng[seed]);
+        if (!ok || memcmp(before, orders, sizeof orders) || memcmp(referenceRng[seed], rng, sizeof referenceRng[seed]))
+            ++errors;
+        if (F(BYTE*, founder, staff+4) != w.roster) ++hires;
+    }
+    printf("hiring with freight original=%d cases=32 hires=%d mismatches=%d\n",original,hires,errors);
+    return !errors && hires == 24;
+}
+
 // Route geometry is outside this contract. Capture the dispatches and retain
 // the actual dispatcher, both selectors, order handling and racer registration.
 static double routeCost;
@@ -441,6 +491,8 @@ static bool Check() {
     const bool limitGot=CheckHireLimit(false);
     const bool hireRef=CheckHiring(true);
     const bool hireGot=CheckHiring(false);
+    const bool freightRef=CheckHiringOrders(true);
+    const bool freightGot=CheckHiringOrders(false);
     const bool initRef=CheckNewDriver(true);
     const bool initGot=CheckNewDriver(false);
     Redirect((void*)0x478260,(void*)RecordChase);
@@ -456,6 +508,6 @@ static bool Check() {
     const bool unloadGot=CheckUnload(false);
     const bool startRef=CheckStart(true);
     const bool startGot=CheckStart(false);
-    return dissolutionRef && dissolutionGot && pursuitRef && pursuitGot && mafiaRef && mafiaGot && ref && got && limitRef && limitGot && hireRef && hireGot && initRef && initGot && unloadRef && unloadGot && startRef && startGot;
+    return freightRef && freightGot && dissolutionRef && dissolutionGot && pursuitRef && pursuitGot && mafiaRef && mafiaGot && ref && got && limitRef && limitGot && hireRef && hireGot && initRef && initGot && unloadRef && unloadGot && startRef && startGot;
 }
 }

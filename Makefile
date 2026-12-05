@@ -20,7 +20,7 @@ PYTHON = python
 RES = king.res
 OUT = king.exe
 
-ALLCPPOBJS = data.obj x87.obj data_image.obj hitch_solver.obj copter_step.obj ai_statics.obj ai_containers.obj ai_drivers.obj ai_saveload.obj ai_task.obj ai_traffic.obj ai_world.obj vector_copy.obj rope_balance.obj cargo_orders.obj road_graph.obj route_search.obj clusters.obj controls.obj core.obj directdraw.obj framework.obj game_app.obj input.obj main_loop.obj mfc.obj media.obj renderer.obj scene.obj sound_files.obj spans.obj vecmath.obj video_mode.obj marine_core.obj marine_grid.obj marine_startup.obj mesh_construct.obj refinement_math.obj wave_vertices.obj deque_pages.obj evaluator.obj native_values.obj natives.obj runtime.obj values.obj directsound.obj provider_records.obj sound_gate.obj timer.obj grid_base.obj grid_support.obj grid_topology.obj terrain.obj terrain_grid.obj gzip.obj drivetrain.obj effects.obj force_feedback.obj game_shell.obj helicopter.obj king_app.obj moving_bodies.obj moving_items.obj object_ids.obj scenery.obj startup.obj vehicle.obj vehicle_engine.obj vehicle_physics.obj vehicle_setup.obj weather.obj world.obj world_objects.obj
+ALLCPPOBJS = data.obj x87.obj data_image.obj hitch_solver.obj copter_step.obj ai_statics.obj ai_containers.obj ai_drivers.obj ai_saveload.obj ai_chunks.obj ai_task.obj ai_traffic.obj ai_world.obj vector_copy.obj rope_balance.obj cargo_orders.obj road_graph.obj route_search.obj clusters.obj controls.obj core.obj directdraw.obj framework.obj game_app.obj input.obj main_loop.obj mfc.obj media.obj renderer.obj scene.obj sound_files.obj spans.obj vecmath.obj video_mode.obj marine_core.obj marine_grid.obj marine_startup.obj mesh_construct.obj refinement_math.obj wave_vertices.obj deque_pages.obj evaluator.obj native_values.obj natives.obj runtime.obj values.obj directsound.obj provider_records.obj sound_gate.obj timer.obj grid_base.obj grid_support.obj grid_topology.obj terrain.obj terrain_grid.obj gzip.obj drivetrain.obj effects.obj force_feedback.obj traffic_signal.obj save_slots.obj game_shell.obj map_overlay.obj panel_text.obj helicopter.obj king_app.obj moving_bodies.obj moving_items.obj object_ids.obj scenery.obj startup.obj vehicle.obj vehicle_engine.obj vehicle_physics.obj vehicle_setup.obj weather.obj world.obj world_objects.obj
 CPPOBJS = $(ALLCPPOBJS) crt.obj
 
 # The C++ code names its libraries itself (the modern static C runtime):
@@ -85,8 +85,32 @@ x87.obj: $(ROOT)\src\common\x87.cpp
 	$(CC) $(CFLAGS) /fp:fast /Fo$@ $(ROOT)\src\common\x87.cpp
 
 $(CPPOBJS): $(ROOT)\Makefile $(ROOT)\src\ai\ai.h $(ROOT)\src\ai\road.h $(ROOT)\src\common\king.h $(ROOT)\src\common\vecmath.h $(ROOT)\src\common\x87.h $(ROOT)\src\truck\car.h
+ai_saveload.obj: $(ROOT)\src\portable\ai_chunks.h $(ROOT)\src\ai\ai_stream_win.h
+vehicle_setup.obj: $(ROOT)\src\portable\wheel_surface.h $(ROOT)\src\portable\wheel_probe.h
+vehicle_physics.obj: $(ROOT)\src\portable\wheel_load.h $(ROOT)\src\portable\body_motion.h
+vehicle.obj: $(ROOT)\src\portable\cargo_load.h $(ROOT)\src\portable\saddle_load.h
+world.obj: $(ROOT)\src\portable\plane_hit.h
+vehicle_setup.obj vehicle_physics.obj vehicle.obj world.obj: $(ROOT)\src\portable\binary32.h
+ai_chunks.obj: $(ROOT)\src\portable\ai_chunks.cpp $(ROOT)\src\portable\ai_chunks.h
+	$(CC) $(CFLAGS) /Fo$@ $(ROOT)\src\portable\ai_chunks.cpp
+
 terrain.obj helicopter.obj: $(ROOT)\src\common\terrain_view.h
+terrain_grid.obj: $(ROOT)\src\terrain\mine_tiles.h $(ROOT)\src\terrain\mine_subdivision.inc
+terrain.obj: $(ROOT)\src\portable\terrain_height.h $(ROOT)\src\portable\terrain_smoothing.h $(ROOT)\src\portable\mine_toes.h
+controls.obj main_loop.obj panel_text.obj renderer.obj game_shell.obj framework.obj media.obj: $(ROOT)\src\engine\company_panel.h
+panel_text.obj media.obj helicopter.obj game_shell.obj framework.obj world_objects.obj: $(ROOT)\src\engine\panel_text.h
+traffic_signal.obj vehicle.obj effects.obj ai_drivers.obj: $(ROOT)\src\truck\traffic_signal.h
+ai_saveload.obj ai_drivers.obj ai_world.obj: $(ROOT)\src\ai\freight_admission.h
+
+ai_world.obj ai_drivers.obj effects.obj: $(ROOT)\src\truck\traffic_motion.h
+save_slots.obj game_shell.obj: $(ROOT)\src\truck\save_slots.h
+
+map_overlay.obj game_shell.obj: $(ROOT)\src\truck\map_overlay.h
+framework.obj: $(ROOT)\src\engine\lcd_text.h
 scene.obj framework.obj: $(ROOT)\src\engine\outline_sphere.h
+renderer.obj: $(ROOT)\src\engine\headlamp_surface.h $(ROOT)\src\engine\headlamp_terrain_shadow.h
+effects.obj vehicle.obj: $(ROOT)\src\common\headlamp_optics.h
+scene.obj renderer.obj effects.obj game_shell.obj: $(ROOT)\src\common\scene_lights.h
 
 # Resources (icon, cursor, title bitmaps, strings) taken from the game's king.exe
 resources:

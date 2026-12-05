@@ -1,0 +1,128 @@
+--- a/src/d2gi/d2gi.h
++++ b/src/d2gi/d2gi.h
+@@ -96,7 +96,7 @@
+ 	VOID ScaleD3D9Rect(const D3D7::D3DRECT* pSrc, D3D9::D3DRECT* pOut);
+ 	VOID SetupWindow();
+ 	void SynchronizeWithDeviceCaps();
+-	void BlitToBackbufferAndPresent(FRECT* backbuffer_rect, D3D9::IDirect3DTexture9* texture, FRECT* texture_rect);
++	void BlitToBackbufferAndPresent(FRECT* backbuffer_rect, D3D9::IDirect3DTexture9* texture, FRECT* texture_rect, bool indexedMenu = false);
+ 
+ 	// Scoped Begin/EndScene for internal use (+ minimap)
+ 	class SceneScope
+--- a/src/d2gi/d2gi.cpp
++++ b/src/d2gi/d2gi.cpp
+@@ -388,7 +388,7 @@
+ 		ScaleFRect(&float_destination_rect, &float_destination_rect);
+ 	}
+ 
+-	BlitToBackbufferAndPresent(&float_destination_rect, source->RequestGPUTexture(), &float_source_rect);
++	BlitToBackbufferAndPresent(&float_destination_rect, source->RequestGPUTexture(), &float_source_rect, true);
+ }
+ 
+ VOID D2GI::OnClear(DWORD dwCount, D3D7::LPD3DRECT pRects, DWORD dwFlags, D3D7::D3DCOLOR col, D3D7::D3DVALUE z, DWORD dwStencil)
+@@ -1265,6 +1265,27 @@
+ 		}
+ 	}
+ 
++	// A windowed backbuffer can be larger than the monitor. The game enumerates
++	// DirectDraw modes before asking us to create its 4:3 logical surface.
++	const int height = D2GIConfig::GetVideoHeight();
++	if (D2GIConfig::GetWindowMode() != WINDOWMODE::FULLSCREEN &&
++	    (height == 1080 || height == 1440 || height == 1600 || height == 2160)) {
++		const DWORD width = height * 4 / 3;
++		auto matches = [&](const D3D7::DDSURFACEDESC2& entry) {
++			return entry.dwWidth == width && entry.dwHeight == DWORD(height) &&
++			       entry.ddpfPixelFormat.dwRGBBitCount == 16;
++		};
++		if (std::none_of(descs.begin(), descs.end(), matches)) {
++			D3D7::DDSURFACEDESC2 mode = {};
++			mode.dwSize = sizeof(mode);
++			mode.dwFlags = DDSD_WIDTH | DDSD_HEIGHT | DDSD_PITCH | DDSD_PIXELFORMAT;
++			mode.dwWidth = width;
++			mode.dwHeight = height;
++			mode.lPitch = width * 2;
++			mode.ddpfPixelFormat = g_pf16_565;
++			descs.push_back(mode);
++		}
++	}
+ 	for (D3D7::DDSURFACEDESC2& desc : descs)
+ 	{
+ 		if (pCallback(&desc, pArg) == DDENUMRET_CANCEL)
+@@ -1325,7 +1346,7 @@
+ 	}
+ }
+ 
+-void D2GI::BlitToBackbufferAndPresent(FRECT* backbuffer_rect, D3D9::IDirect3DTexture9* texture, FRECT* texture_rect)
++void D2GI::BlitToBackbufferAndPresent(FRECT* backbuffer_rect, D3D9::IDirect3DTexture9* texture, FRECT* texture_rect, bool indexedMenu)
+ {
+ 	// It's better not to use ComPtr here: we must release backbuffer before Present()
+ 	// call as Reset() call may happen inside.
+@@ -1337,7 +1358,7 @@
+ 	// and it seems that it can be bugged in some device drivers.
+ 	// Shader-based blitter is more stable solution.
+ 	TryBeginScene();
+-	m_Blitter.Blit(backbuffer, backbuffer_rect, texture, texture_rect, false);
++	m_Blitter.Blit(backbuffer, backbuffer_rect, texture, texture_rect, false, indexedMenu);
+ 	TryEndScene();
+ 
+ 	backbuffer->Release();
+--- a/src/d2gi/d2gi_blitter.h
++++ b/src/d2gi/d2gi_blitter.h
+@@ -18,5 +18,5 @@
+ 	void ReleaseResource(bool bResettingDevice);
+ 	void LoadResource(bool bResettingDevice);
+ ;
+-	void Blit(D3D9::IDirect3DSurface9*, const FRECT*, D3D9::IDirect3DTexture9*, const FRECT*, bool bEmulateCK);
++	void Blit(D3D9::IDirect3DSurface9*, const FRECT*, D3D9::IDirect3DTexture9*, const FRECT*, bool bEmulateCK, bool indexedMenu = false);
+ };
+--- a/src/d2gi/d2gi_blitter.cpp
++++ b/src/d2gi/d2gi_blitter.cpp
+@@ -70,14 +70,14 @@
+ }
+ 
+ void D2GIBlitter::Blit(IDirect3DSurface9* pDst, const FRECT* pDstRT,
+-	IDirect3DTexture9* pSrc, const FRECT* pSrcRT, bool bEmulateCK)
++	IDirect3DTexture9* pSrc, const FRECT* pSrcRT, bool bEmulateCK, bool indexedMenu)
+ {
+ 	IDirect3DDevice9* pDev = GetD3D9Device();
+ 
+ 	struct
+ 	{
+ 		float x, y, z, w;
+-	} vsConstants[2], psConstants[1];
++	} vsConstants[2], psConstants[2] = {};
+ 
+ 	auto& vScreenPosRect = vsConstants[0];
+ 	auto& vTextureRect = vsConstants[1];
+@@ -140,6 +140,15 @@
+ 	vTextureBorder.z = (rtSrc.fRight - 0.5f) / sSrcDesc.Width;
+ 	vTextureBorder.w = (rtSrc.fBottom - 0.5f) / sSrcDesc.Height;
+ 
++	// Make indexed menu edges less diffuse only on magnified axes. At 1:1 or
++	// when reducing an image the current bilinear sampling is preserved.
++	if (indexedMenu && rtSrc.GetWidth() > 0 && rtSrc.GetHeight() > 0) {
++		auto& filter = psConstants[1];
++		filter.x = (float)sSrcDesc.Width;
++		filter.y = (float)sSrcDesc.Height;
++		filter.z = std::min(1.f, std::max(0.f, rtDst.GetWidth() / rtSrc.GetWidth() - 1.f)) / filter.x;
++		filter.w = std::min(1.f, std::max(0.f, rtDst.GetHeight() / rtSrc.GetHeight() - 1.f)) / filter.y;
++	}
+ 	vScreenPosRect.x = 2.0f * rtDst.GetWidth() / (FLOAT)sDstDesc.Width;
+ 	vScreenPosRect.y = 2.0f * rtDst.GetHeight() / (FLOAT)sDstDesc.Height;
+ 
+--- a/src/d2gi/shaders/d2gi_blitter_ps.hlsl
++++ b/src/d2gi/shaders/d2gi_blitter_ps.hlsl
+@@ -5,8 +5,13 @@
+ float4 g_vBorder:register(c0);
+ 
+ 
++float4 menuFilter : register(c1);
++
+ float4 main(float2 vTC : TEXCOORD0) : COLOR0
+ {
++	// Interpolate adjacent texels with a monotonic cubic curve on enlarged menus.
++	float2 phase = frac(vTC * menuFilter.xy - 0.5);
++	vTC += (phase * (1.0 - phase) * (2.0 * phase - 1.0)) * menuFilter.zw;
+ 	vTC = clamp(vTC, g_vBorder.xy, g_vBorder.zw);
+ 	return tex2D(g_txSourceTexture, vTC);
+ }

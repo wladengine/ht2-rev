@@ -14,6 +14,41 @@ static BYTE vehicles[2][22400], bodies[2][17000];
 static bool original;
 static int substeps;
 
+static bool CheckSaddleLoads()
+{
+    const auto stock = reinterpret_cast<double (__thiscall*)(BYTE*, const float*)>(0x4eec80);
+    static BYTE body[17000];
+    const float down[] = {0.f, 0.f, -1.f};
+    const Wc_V hitch = {.25f, 2.f, .25f};
+    gameplay::SetWorld(0x697f9c+2416+168, hitch);
+    F(int, body, 2252) = 1;
+    bool passed = true;
+    for (int count : {3, 5}) {
+        std::uint32_t seed = 0x81, digest = 2166136261u;
+        int errors = 0;
+        F(int, body, 3540) = count;
+        for (int i = 0; i < 4096; ++i) {
+            const auto sample = axle_samples::nextSaddle(seed, count, (i & 1) != 0);
+            F(float, body, 7360) = sample.axles.first;
+            F(float, body, 7384) = sample.axles.middle;
+            F(float, body, 7408) = sample.axles.last;
+            memcpy(body+10128, sample.frame, sizeof sample.frame);
+            F(float, body, 9792) = sample.mass;
+            const double expected = stock(body, down);
+            const double actual = Trailer_SaddleLoad(body, nullptr, down);
+            digest = axle_samples::hashLoad(digest, expected);
+            if (memcmp(&expected, &actual, sizeof actual)) {
+                if (!errors) printf("saddle first unequal count=%d layout=%d load=%.17g/%.17g\n",
+                                    count, i, expected, actual);
+                ++errors;
+            }
+        }
+        printf("saddle load wheels=%d layouts=4096 steam=%08x mismatches=%d\n", count, digest, errors);
+        passed &= errors == 0;
+    }
+    return passed;
+}
+
 static int __fastcall OneStep(BYTE* body) {
     if (original) reinterpret_cast<int (__thiscall*)(BYTE*, int)>(0x4f8260)(body, 1);
     else Body_SubStep(body, nullptr, 1);

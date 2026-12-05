@@ -71,6 +71,21 @@ static void settle(BYTE* human, BYTE* trailer, BYTE** towns, BYTE** end, const c
     const double cash = field<double>(human, 136);
     require(transfer(human, wrong, -1.) == 0 && field<BYTE*>(trailer, 32) == order + 144 &&
             field<double>(human, 136) == cash, "wrong destination retains freight and balance");
+    if (receiptPlayer) {
+        field<int>(order, 104) = 1;
+        bool second = strstr(GetCommandLineA(), "--receipt-second") != nullptr;
+        field<int>(global(0x68d164), 0) = second ? 1 : 0;
+        // Supply the outstanding roster size at the instant of unloading.
+        static BYTE* roster[1];
+        BYTE* head = field<BYTE*>(global(0x68b990), 0);
+        for (BYTE* p = field<BYTE*>(head, 0); p != head; p = field<BYTE*>(p, 0))
+            if (field<int>(p, 92) == 2) { roster[0] = p; break; }
+        require(roster[0] != nullptr, "race opponent");
+        field<BYTE**>(global(0x68a980), 0) = roster;
+        field<BYTE**>(global(0x68a984), 0) = roster + (expectedStreak != 0);
+        field<BYTE**>(global(0x68a988), 0) = roster + 1;
+        field<int>(human, 536) = expectedStreak ? expectedStreak - 1 : 0;
+    }
     require(transfer(human, right, -1.) == 0 && field<BYTE*>(trailer, 32) == order, "destination unloads");
     const double paid = field<double>(human, 136);
     require(paid > cash, "positive receipt");
@@ -83,6 +98,7 @@ static void check(BYTE* human, bool roadside, bool interactions) {
     approach::frameDouble(ROUTINE(displayScreenMessage, 0x483cb0), skipBanner);
     BYTE** models = field<BYTE**>(global(0x68cfd8), 0);
     BYTE* drivers = field<BYTE*>(global(0x68b990), 0);
+    BYTE* compatibleBody = field<BYTE*>(human, 516);
     BYTE* tractor = nullptr;
     for (BYTE* p = field<BYTE*>(drivers, 0); p != drivers; p = field<BYTE*>(p, 0)) {
         BYTE* vehicle = field<BYTE*>(p, 516);
@@ -126,7 +142,9 @@ static void check(BYTE* human, bool roadside, bool interactions) {
         fprintf(report, "roadside initial=%g quoted=%.6f\n", initial, quoted);
         for (int offset = 168; offset >= 132; offset -= 12)
             ROUTINE(Vec1_Free, 0x44b090)(reinterpret_cast<BYTE**>(preview + offset), 0);
+        field<int>(human, 536) = 9;
         ROUTINE(Ai_PickPresent, 0x41f0d0)(int(human), int(roadTanker));
+        require(field<int>(human, 536) == 0, "accepting roadside freight still breaks the streak");
         BYTE* trailer = field<BYTE*>(human, 520);
         require(trailer == roadHold && field<double>(field<BYTE*>(trailer, 28), 56) == quoted, "quoted trailer attached");
         settle(human, trailer, towns, end, "roadside freight");
@@ -148,16 +166,32 @@ static void check(BYTE* human, bool roadside, bool interactions) {
     }
     require(oil.town >= 0 && ordinary.town >= 0, "real fuel and dry offers");
     require(transfer(human, oil, 1.) == -10, "fuel refused for bare tractor");
-    ROUTINE(Ai_PickPresent, 0x41f0d0)(int(human), int(tanker));
+    if (interactions) {
+        tanker_interactions::ruleReport = fopen("cargo-rules.txt", "w");
+        require(tanker_interactions::ruleReport != nullptr, "open cargo results");
+        field<int>(human, 536) = 9;
+        ROUTINE(Ai_PickPresentLater, 0x41f5e0)(int(human), int(tanker));
+        int afterRequest = field<int>(human, 536);
+        BYTE* queue = field<BYTE*>(global(0x68b99c), 0);
+        BYTE* task = field<BYTE*>(field<BYTE*>(queue, 0), 8);
+        require(field<BYTE*>(task, 52) == tanker, "queued empty tanker");
+        ROUTINE(Ai_PresentCheck, 0x41f940)(task);
+        require(afterRequest == (tanker_interactions::originalRules ? 0 : 9) &&
+                field<int>(human, 536) == afterRequest, "empty coupling streak at both stages");
+        fprintf(tanker_interactions::ruleReport, "empty coupling streak=9->%d->%d\n", afterRequest, field<int>(human, 536));
+    } else {
+        ROUTINE(Ai_PickPresent, 0x41f0d0)(int(human), int(tanker));
+    }
     BYTE* trailer = field<BYTE*>(human, 520);
     require(trailer && (modelFlags(trailer) & 1), "tanker attached");
     if (interactions) tanker_interactions::damage(human, false);
     require(transfer(human, ordinary, 1.) == -11, "dry freight refused for tanker");
     require(transfer(human, oil, 1.) == 0, "depot loads tanker");
     if (interactions) {
-        tanker_interactions::container(human, true);
+        tanker_interactions::container(human, true, compatibleBody);
         tanker_interactions::checkReceipt(human);
         tanker_interactions::damage(human, true);
+        fclose(tanker_interactions::ruleReport);
         return;
     }
     fprintf(report, "depot=%d bare=-10 dry=-11\n", oil.town);
